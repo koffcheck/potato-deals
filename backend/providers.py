@@ -2,7 +2,6 @@ import html
 import json
 import re
 import time
-from abc import ABC, abstractmethod
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse, urlunparse
@@ -38,26 +37,7 @@ def store_country_from_region(region: str) -> str:
     return mapping.get(normalized, normalized)
 
 
-class PriceProvider(ABC):
-    @abstractmethod
-    def getCurrentPrice(self, appid: int, region: str) -> Optional[Dict[str, Any]]:
-        raise NotImplementedError
-
-    @abstractmethod
-    def getLastSale(self, game_cache: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        raise NotImplementedError
-
-    @abstractmethod
-    def getPriceHistory(self, game_cache: Dict[str, Any]) -> List[Dict[str, Any]]:
-        raise NotImplementedError
-
-    @abstractmethod
-    def getAllTimeLow(self, game_cache: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        raise NotImplementedError
-
-    @abstractmethod
-    def getAllTimeHigh(self, game_cache: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        raise NotImplementedError
+SYNTHETIC_HISTORY_SOURCES = {"synthetic_baseline", "current_snapshot"}
 
 
 class SteamDbHistoryProvider:
@@ -70,6 +50,9 @@ class SteamDbHistoryProvider:
             "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 PotatoDeals/3.1"
         )
         self._cache: Dict[str, List[Dict[str, Any]]] = {}
+        # SteamDB blocks most automated clients; after a hard refusal stop trying
+        # for the rest of the session instead of paying a timeout per game.
+        self._disabled = False
 
     def _fetch_json(self, url: str) -> Any:
         return fetch_json_with_retry(
@@ -86,9 +69,6 @@ class SteamDbHistoryProvider:
             return None
         if not (parsed >= 0):
             return None
-        # Some APIs can return cents instead of major currency units.
-        if parsed > 100000:
-            parsed = parsed / 100.0
         return round(parsed, 2)
 
     def _to_epoch(self, value: Any) -> Optional[int]:
@@ -208,15 +188,24 @@ class SteamDbHistoryProvider:
         if cached is not None:
             return cached
 
+        if self._disabled:
+            return []
+
+        # Only the region-specific endpoint: a region-less answer would be in a
+        # different currency than the one we label it with.
         urls = [
             f"https://steamdb.info/api/GetPriceHistory/?appid={appid}&cc={normalized_region}",
-            f"https://steamdb.info/api/GetPriceHistory/?appid={appid}",
         ]
 
         for url in urls:
             try:
                 payload = self._fetch_json(url)
-            except (RateLimitError, RequestFailedError):
+            except RateLimitError:
+                self._disabled = True
+                continue
+            except RequestFailedError as err:
+                if str(err).startswith("http_error_4"):
+                    self._disabled = True
                 continue
 
             raw_points: List[Dict[str, Any]] = []
@@ -564,7 +553,7 @@ class SteamSalesProvider:
         return dict(result)
 
 
-class SteamPriceProvider(PriceProvider):
+class SteamPriceProvider:
     def __init__(self, request_timeout: int = 10) -> None:
         self.request_timeout = request_timeout
         self.user_agent = (
@@ -572,6 +561,9 @@ class SteamPriceProvider(PriceProvider):
             "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 PotatoDeals/2.0"
         )
         self.cheapshark_provider = CheapSharkPriceProvider(request_timeout=3)
+        # Upper bound for one price refresh, so a slow network cannot keep the
+        # panel busy for many minutes. Games not reached keep their cached price.
+        self.time_budget_seconds = 75.0
         self.steamdb_history_provider = SteamDbHistoryProvider(request_timeout=4)
 
     def _fetch_json(self, url: str) -> Dict[str, Any]:
@@ -876,125 +868,85 @@ class SteamPriceProvider(PriceProvider):
         ordered = sorted(errors.items(), key=lambda item: (-item[1], item[0]))
         return ";".join(f"{code}:{count}" for code, count in ordered[:6])
 
-    def getCurrentPrices(self, appids: List[int], region: str) -> Dict[str, Any]:
-        if not appids:
-            return {"prices": {}, "titles": {}, "rate_limited": False, "rate_limited_ids": [], "error_detail": ""}
+    def _fetch_basic_title(self, appid: int, store_country: str) -> Optional[str]:
+        basic_url = (
+            f"https://store.steampowered.com/api/appdetails"
+            f"?appids={appid}&cc={store_country}&l=en&filters=basic"
+        )
+        basic_payload = self._fetch_json(basic_url)
+        return self._extract_basic_title(appid, basic_payload)
 
+    def getCurrentPrices(
+        self,
+        appids: List[int],
+        region: str,
+        time_budget_seconds: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        if not appids:
+            return {
+                "prices": {},
+                "titles": {},
+                "rate_limited": False,
+                "rate_limited_ids": [],
+                "deferred_ids": [],
+                "error_detail": "",
+            }
+
+        budget = self.time_budget_seconds if time_budget_seconds is None else time_budget_seconds
+        started = time.monotonic()
         results: Dict[int, Optional[Dict[str, Any]]] = {}
         titles: Dict[int, str] = {}
         rate_limited_ids = set()
+        deferred_ids: List[int] = []
         rate_limited = False
         error_counts: Dict[str, int] = {}
-        for index in range(0, len(appids), 1):
-            chunk = appids[index : index + 1]
-            appids_query = ",".join(str(appid) for appid in chunk)
-            store_country = store_country_from_region(region)
-            url = f"https://store.steampowered.com/api/appdetails?appids={appids_query}&cc={store_country}&l=en"
+        store_country = store_country_from_region(region)
+
+        for position, appid in enumerate(appids):
+            if rate_limited or (budget > 0 and time.monotonic() - started > budget):
+                # Steam is throttling us or we ran out of time: keep the cached
+                # prices for the rest and try them on the next refresh.
+                for rest in appids[position:]:
+                    results[rest] = None
+                    if rate_limited:
+                        rate_limited_ids.add(rest)
+                    else:
+                        deferred_ids.append(rest)
+                break
+
+            url = f"https://store.steampowered.com/api/appdetails?appids={appid}&cc={store_country}&l=en"
+            payload: Any = None
             try:
                 payload = self._fetch_json(url)
             except RateLimitError:
                 rate_limited = True
-                rate_limited_ids.update(chunk)
+                rate_limited_ids.add(appid)
                 self._record_error(error_counts, "rate_limited")
-                for appid in chunk:
-                    results[appid] = None
+                results[appid] = None
                 continue
             except RequestFailedError as err:
                 self._record_error(error_counts, str(err))
-                for appid in chunk:
-                    results[appid] = None
-                    basic_url = (
-                        f"https://store.steampowered.com/api/appdetails"
-                        f"?appids={appid}&cc={store_country}&l=en&filters=basic"
-                    )
-                    try:
-                        basic_payload = self._fetch_json(basic_url)
-                        basic_title = self._extract_basic_title(appid, basic_payload)
-                        if basic_title:
-                            titles[appid] = basic_title
-                    except RateLimitError:
-                        rate_limited = True
-                        rate_limited_ids.add(appid)
-                        self._record_error(error_counts, "rate_limited")
-                    except RequestFailedError as fallback_err:
-                        self._record_error(error_counts, str(fallback_err))
-                continue
+                payload = None
 
-            if not isinstance(payload, dict):
+            if payload is not None and not isinstance(payload, dict):
                 self._record_error(error_counts, "invalid_appdetails_payload")
-                for appid in chunk:
-                    results[appid] = None
-                    basic_url = (
-                        f"https://store.steampowered.com/api/appdetails"
-                        f"?appids={appid}&cc={store_country}&l=en&filters=basic"
-                    )
-                    try:
-                        basic_payload = self._fetch_json(basic_url)
-                        basic_title = self._extract_basic_title(appid, basic_payload)
-                        if basic_title:
-                            titles[appid] = basic_title
-                    except RateLimitError:
-                        rate_limited = True
-                        rate_limited_ids.add(appid)
-                        self._record_error(error_counts, "rate_limited")
-                    except RequestFailedError as fallback_err:
-                        self._record_error(error_counts, str(fallback_err))
-                continue
+                payload = None
 
-            for appid in chunk:
-                results[appid] = self._extract_price(appid, payload, region)
-                title = self._extract_title(appid, payload)
-                if title:
-                    titles[appid] = title
-                if results[appid] is not None:
-                    continue
-                # Fallback for edge cases where batch response misses an app.
-                single_url = f"https://store.steampowered.com/api/appdetails?appids={appid}&cc={store_country}&l=en"
+            results[appid] = self._extract_price(appid, payload, region) if payload else None
+            title = self._extract_title(appid, payload) if payload else None
+            if title:
+                titles[appid] = title
+            else:
                 try:
-                    single_payload = self._fetch_json(single_url)
-                    results[appid] = self._extract_price(appid, single_payload, region)
-                    fallback_title = self._extract_title(appid, single_payload)
-                    if fallback_title:
-                        titles[appid] = fallback_title
+                    basic_title = self._fetch_basic_title(appid, store_country)
+                    if basic_title:
+                        titles[appid] = basic_title
                 except RateLimitError:
                     rate_limited = True
                     rate_limited_ids.add(appid)
                     self._record_error(error_counts, "rate_limited")
-                    results[appid] = None
-                except RequestFailedError as err:
-                    self._record_error(error_counts, str(err))
-                    results[appid] = None
-                    basic_url = (
-                        f"https://store.steampowered.com/api/appdetails"
-                        f"?appids={appid}&cc={store_country}&l=en&filters=basic"
-                    )
-                    try:
-                        basic_payload = self._fetch_json(basic_url)
-                        basic_title = self._extract_basic_title(appid, basic_payload)
-                        if basic_title:
-                            titles[appid] = basic_title
-                    except RateLimitError:
-                        rate_limited = True
-                        rate_limited_ids.add(appid)
-                        self._record_error(error_counts, "rate_limited")
-                    except RequestFailedError as fallback_err:
-                        self._record_error(error_counts, str(fallback_err))
-                if not titles.get(appid):
-                    basic_url = (
-                        f"https://store.steampowered.com/api/appdetails"
-                        f"?appids={appid}&cc={store_country}&l=en&filters=basic"
-                    )
-                    try:
-                        basic_payload = self._fetch_json(basic_url)
-                        basic_title = self._extract_basic_title(appid, basic_payload)
-                        if basic_title:
-                            titles[appid] = basic_title
-                    except RateLimitError:
-                        rate_limited = True
-                        rate_limited_ids.add(appid)
-                        self._record_error(error_counts, "rate_limited")
-                    except RequestFailedError as fallback_err:
-                        self._record_error(error_counts, str(fallback_err))
+                except RequestFailedError as fallback_err:
+                    self._record_error(error_counts, str(fallback_err))
 
             time.sleep(0.2)
 
@@ -1003,13 +955,9 @@ class SteamPriceProvider(PriceProvider):
             "titles": titles,
             "rate_limited": rate_limited,
             "rate_limited_ids": sorted(rate_limited_ids),
+            "deferred_ids": deferred_ids,
             "error_detail": self._format_error_detail(error_counts),
         }
-
-    def getCurrentPrice(self, appid: int, region: str) -> Optional[Dict[str, Any]]:
-        result = self.getCurrentPrices([appid], region)
-        prices = result.get("prices", {})
-        return prices.get(appid)
 
     def getPriceHistory(self, game_cache: Dict[str, Any]) -> List[Dict[str, Any]]:
         history = game_cache.get("history", [])
@@ -1124,7 +1072,11 @@ class SteamPriceProvider(PriceProvider):
         return result
 
     def _derive_history_metrics(self, game_cache: Dict[str, Any]) -> None:
-        history = self.getPriceHistory(game_cache)
+        history = [
+            point
+            for point in self.getPriceHistory(game_cache)
+            if isinstance(point, dict) and str(point.get("source", "")) not in SYNTHETIC_HISTORY_SOURCES
+        ]
         verified = self._history_last_six_months(history)
 
         if len(verified) < 2:
@@ -1158,43 +1110,8 @@ class SteamPriceProvider(PriceProvider):
             "currency": best_high.get("currency"),
             "timestamp": best_high.get("timestamp"),
         }
-        # Only mark as verified if we have non-synthetic history
-        has_real = any(
-            str(p.get("source", "")) not in ("synthetic_baseline", "current_snapshot")
-            for p in history
-        )
-        game_cache["all_time_low_verified"] = has_real
-
-    def getLastSale(self, game_cache: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        history = game_cache.get("history_6m", [])
-        if not isinstance(history, list) or not history:
-            history = self.getPriceHistory(game_cache)
-        for item in reversed(history):
-            if item.get("on_sale"):
-                return item
-        return None
-
-    def getAllTimeLow(self, game_cache: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        history = self.getPriceHistory(game_cache)
-        if not history:
-            return None
-        best = min(history, key=lambda x: x.get("price", float("inf")))
-        return {
-            "price": best.get("price"),
-            "currency": best.get("currency"),
-            "timestamp": best.get("timestamp"),
-        }
-
-    def getAllTimeHigh(self, game_cache: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        history = self.getPriceHistory(game_cache)
-        if not history:
-            return None
-        best = max(history, key=lambda x: x.get("initial_price", x.get("price", 0)))
-        return {
-            "price": best.get("initial_price", best.get("price")),
-            "currency": best.get("currency"),
-            "timestamp": best.get("timestamp"),
-        }
+        # A single snapshot says nothing about the historical low.
+        game_cache["all_time_low_verified"] = len(history) >= 2
 
     def _generate_fallback_history(self, game_cache: Dict[str, Any]) -> List[Dict[str, Any]]:
         """Generate minimal chart data from current price when real history is unavailable."""
@@ -1253,13 +1170,14 @@ class SteamPriceProvider(PriceProvider):
     def update_prices(self, appids: List[int], region: str, cache: Dict[str, Any]) -> Dict[str, Any]:
         updated = 0
         failed = 0
+        started = time.monotonic()
         batch = self.getCurrentPrices(appids, region)
         batch_prices = batch.get("prices", {})
+        deferred_ids = set(batch.get("deferred_ids", []))
         titles = batch.get("titles", {})
         rate_limited = bool(batch.get("rate_limited", False))
         rate_limited_ids = set(batch.get("rate_limited_ids", []))
         error_detail = str(batch.get("error_detail", "") or "").strip()
-        fallback_used = 0
         steamdb_history_backfilled = 0
 
         # CheapShark is used only as a metadata fallback (e.g., metacritic).
@@ -1277,6 +1195,8 @@ class SteamPriceProvider(PriceProvider):
                 game_cache = cache.setdefault(key, {})
                 if appid in rate_limited_ids:
                     game_cache["last_error"] = "price_rate_limited"
+                elif appid in deferred_ids:
+                    game_cache["last_error"] = "price_update_deferred"
                 else:
                     game_cache["last_error"] = "missing_price_data"
                 continue
@@ -1291,11 +1211,13 @@ class SteamPriceProvider(PriceProvider):
                     game_cache["pinned"] = legacy_cache.get("pinned")
 
             raw_history = game_cache.get("history")
-            if isinstance(raw_history, list):
-                history = raw_history
-            else:
-                history = []
-                game_cache["history"] = history
+            # Older versions persisted synthetic chart points; never keep them.
+            history = [
+                point
+                for point in (raw_history if isinstance(raw_history, list) else [])
+                if isinstance(point, dict) and str(point.get("source", "")) not in SYNTHETIC_HISTORY_SOURCES
+            ]
+            game_cache["history"] = history
 
             game_cache["current"] = current
 
@@ -1354,7 +1276,8 @@ class SteamPriceProvider(PriceProvider):
             merged_history = self._merge_history(history, [])
             history_6m = self._history_last_six_months(merged_history)
 
-            if len(history_6m) < 2:
+            within_budget = time.monotonic() - started <= self.time_budget_seconds + 15.0
+            if len(history_6m) < 2 and within_budget:
                 steamdb_history = self.steamdb_history_provider.get_price_history(
                     appid=appid,
                     region=region,
@@ -1370,21 +1293,15 @@ class SteamPriceProvider(PriceProvider):
             game_cache["history"] = merged_history
             self._derive_history_metrics(game_cache)
 
-            # If still not enough history for chart, generate synthetic fallback
-            if len(game_cache.get("history_6m", [])) < 2:
-                fallback = self._generate_fallback_history(game_cache)
-                if fallback:
-                    merged_history = self._merge_history(merged_history, fallback)
-                    game_cache["history"] = merged_history
-                    self._derive_history_metrics(game_cache)
-                    if not game_cache.get("history_source") or game_cache["history_source"] == "none":
-                        game_cache["history_source"] = "synthetic_fallback"
-
-            if not game_cache.get("history_source"):
-                if len(game_cache.get("history_6m", [])) >= 2:
-                    game_cache["history_source"] = "local_tracking"
-                else:
-                    game_cache["history_source"] = "none"
+            real_6m_count = len(game_cache.get("history_6m", []))
+            if real_6m_count < 2:
+                # Not enough real data: show an illustrative chart only. These
+                # points live in history_6m for display and are never saved into
+                # "history" nor used for lows or notifications.
+                game_cache["history_6m"] = self._generate_fallback_history(game_cache)
+                game_cache["history_source"] = "synthetic_fallback"
+            elif game_cache.get("history_source") in (None, "", "none", "synthetic_fallback"):
+                game_cache["history_source"] = "local_tracking"
 
             game_cache["last_error"] = None
             game_cache.setdefault("notify_enabled", False)
@@ -1397,7 +1314,7 @@ class SteamPriceProvider(PriceProvider):
             "rate_limited": rate_limited,
             "titles": titles,
             "error_detail": error_detail,
-            "fallback_used": fallback_used,
+            "deferred": len(deferred_ids),
             "steamdb_history_backfilled": steamdb_history_backfilled,
         }
 
@@ -1439,47 +1356,6 @@ class CheapSharkPriceProvider:
             return ""
         ordered = sorted(errors.items(), key=lambda item: (-item[1], item[0]))
         return ";".join(f"{code}:{count}" for code, count in ordered[:6])
-
-    def _pick_best_deal(self, deals: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-        valid_deals = [deal for deal in deals if self._safe_float(deal.get("salePrice")) is not None]
-        if not valid_deals:
-            return None
-        steam_deals = [deal for deal in valid_deals if str(deal.get("storeID", "")).strip() == "1"]
-        pool = steam_deals if steam_deals else valid_deals
-        return min(pool, key=lambda item: self._safe_float(item.get("salePrice")) or 10_000_000.0)
-
-    def _build_price(self, deal: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        sale = self._safe_float(deal.get("salePrice"))
-        if sale is None:
-            return None
-        normal = self._safe_float(deal.get("normalPrice"))
-        if normal is None or normal < sale:
-            normal = sale
-
-        savings = self._safe_float(deal.get("savings"))
-        if savings is not None:
-            discount = int(round(max(0.0, min(savings, 99.0))))
-        else:
-            discount = int(round(((normal - sale) / normal) * 100)) if normal > 0 else 0
-        discount = max(0, min(discount, 99))
-
-        title = str(deal.get("title") or "").strip()
-
-        # Extract Metacritic score from CheapShark deal
-        metacritic_score = self._safe_int(deal.get("metacriticScore"))
-        if metacritic_score is not None and metacritic_score <= 0:
-            metacritic_score = None
-
-        return {
-            "price": round(sale, 2),
-            "initial_price": round(normal, 2),
-            "currency": "USD",
-            "discount_percent": discount,
-            "on_sale": discount > 0,
-            "title": title or None,
-            "metacritic_score": metacritic_score,
-            "retrieved_at": utc_now_iso(),
-        }
 
     def _timestamp_from_unix(self, value: Any) -> str:
         parsed = self._safe_int(value)
@@ -1602,79 +1478,6 @@ class CheapSharkPriceProvider:
 
         return results
 
-    def getCurrentPrices(self, appids: List[int]) -> Dict[str, Any]:
-        if not appids:
-            return {
-                "prices": {},
-                "titles": {},
-                "all_time_low_hints": {},
-                "rate_limited": False,
-                "rate_limited_ids": [],
-                "error_detail": "",
-            }
-
-        start_ts = time.monotonic()
-        max_budget_seconds = 22.0
-        prices: Dict[int, Optional[Dict[str, Any]]] = {}
-        titles: Dict[int, str] = {}
-        low_hints: Dict[int, Optional[Dict[str, Any]]] = {}
-        error_counts: Dict[str, int] = {}
-        rate_limited = False
-        rate_limited_ids = set()
-        details_cache: Dict[str, Optional[Dict[str, Any]]] = {}
-
-        for appid in appids:
-            if time.monotonic() - start_ts > max_budget_seconds:
-                self._record_error(error_counts, "fallback_time_budget_exceeded")
-                prices[appid] = None
-                continue
-
-            url = f"https://www.cheapshark.com/api/1.0/deals?steamAppID={appid}&pageSize=12"
-            try:
-                payload = self._fetch_json(url)
-            except RateLimitError:
-                rate_limited = True
-                rate_limited_ids.add(appid)
-                self._record_error(error_counts, "rate_limited")
-                prices[appid] = None
-                continue
-            except RequestFailedError as err:
-                self._record_error(error_counts, str(err))
-                prices[appid] = None
-                continue
-
-            deals = payload if isinstance(payload, list) else []
-            if not deals:
-                prices[appid] = None
-                continue
-
-            best = self._pick_best_deal([deal for deal in deals if isinstance(deal, dict)])
-            if not best:
-                prices[appid] = None
-                continue
-
-            built = self._build_price(best)
-            prices[appid] = built
-            if built and built.get("title"):
-                titles[appid] = str(built["title"])
-
-            game_id = str(best.get("gameID", "")).strip()
-            if game_id:
-                details = self._fetch_game_details(game_id, details_cache)
-                if details and details.get("cheapest_price_ever"):
-                    low_hints[appid] = details["cheapest_price_ever"]
-
-            time.sleep(0.05)
-
-        return {
-            "prices": prices,
-            "titles": titles,
-            "all_time_low_hints": low_hints,
-            "rate_limited": rate_limited,
-            "rate_limited_ids": sorted(rate_limited_ids),
-            "error_detail": self._format_error_detail(error_counts),
-        }
-
 
 class ExchangeRateProvider:
     def __init__(self, request_timeout: int = 10) -> None:
@@ -1701,14 +1504,16 @@ class ExchangeRateProvider:
         updated_at = existing_rates.get("updated_at")
         if updated_at and not force:
             try:
-                updated_dt = datetime.fromisoformat(updated_at)
+                updated_dt = datetime.fromisoformat(str(updated_at).replace("Z", "+00:00"))
+                if updated_dt.tzinfo is None:
+                    updated_dt = updated_dt.replace(tzinfo=timezone.utc)
                 if datetime.now(timezone.utc) - updated_dt < timedelta(hours=max_age_hours):
                     return {
                         "cache": existing_rates,
                         "from_cache": True,
                         "error": None,
                     }
-            except ValueError:
+            except (TypeError, ValueError):
                 pass
 
         url = "https://open.er-api.com/v6/latest/USD"

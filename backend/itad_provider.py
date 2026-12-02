@@ -1,24 +1,24 @@
 """
-IsThereAnyDeal (ITAD) API v2 — price history provider.
+IsThereAnyDeal (ITAD) API v2 - price history provider.
 
-Fetches real historical price data (time series) for Steam games
-from ITAD's History log endpoint.
-
-Requires an API key: https://isthereanydeal.com/apps/my/
+Fetches real historical Steam price data for a game from ITAD's history
+endpoint. Requires a free API key: https://isthereanydeal.com/apps/my/
+Without a key the provider stays silent and the plugin uses local tracking.
 """
 
 import logging
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
-from urllib.parse import quote, urlencode
+from urllib.parse import urlencode
 
-from .http_utils import RequestFailedError, RateLimitError, fetch_json_with_retry
+from .http_utils import RateLimitError, RequestFailedError, fetch_json_with_retry
 
 logger = logging.getLogger("potato_deals.itad")
 
 ITAD_BASE = "https://api.isthereanydeal.com"
 STEAM_SHOP_ID = 61  # Steam's shop ID in ITAD
+HISTORY_CACHE_SECONDS = 6 * 60 * 60
 
 
 class ITADHistoryProvider:
@@ -27,81 +27,99 @@ class ITADHistoryProvider:
     def __init__(self, api_key: str = "", request_timeout: int = 8) -> None:
         self.api_key = api_key
         self.request_timeout = request_timeout
-        self.user_agent = "PotatoDeals/3.0 (Decky Loader plugin)"
-        # Cache: steam_appid -> ITAD game ID (stable, changes rarely)
+        self.user_agent = "PotatoDeals/3.2 (Decky Loader plugin)"
+        # steam_appid -> ITAD game id (stable, changes rarely)
         self._id_cache: Dict[int, Optional[str]] = {}
-        # Rate limiting
+        # (appid, country) -> (fetched_at_monotonic, history)
+        self._history_cache: Dict[str, Any] = {}
         self._last_request_time: float = 0.0
-        self._min_request_interval: float = 0.15  # 150ms between requests
+        self._min_request_interval: float = 0.15
 
     def _rate_limit(self) -> None:
-        """Simple rate limiter: ~6 req/s."""
         elapsed = time.monotonic() - self._last_request_time
         if elapsed < self._min_request_interval:
             time.sleep(self._min_request_interval - elapsed)
         self._last_request_time = time.monotonic()
 
     def _fetch_json(self, url: str) -> Any:
-        """Fetch JSON with rate limiting and retries."""
         self._rate_limit()
         return fetch_json_with_retry(
             url,
             timeout=self.request_timeout,
             user_agent=self.user_agent,
-            max_retries=2,
+            max_retries=1,
             backoff_seconds=1.0,
         )
 
     def is_configured(self) -> bool:
-        """Check if ITAD API key is set."""
         return bool(self.api_key and self.api_key.strip())
 
-    # ── ITAD Game ID Lookup ──────────────────────────────────────────────
+    def set_api_key(self, api_key: str) -> None:
+        api_key = str(api_key or "").strip()
+        if api_key != self.api_key:
+            self.api_key = api_key
+            self._id_cache.clear()
+            self._history_cache.clear()
 
     def lookup_itad_id(self, steam_appid: int) -> Optional[str]:
-        """Resolve Steam appid → ITAD game ID (cached)."""
+        """Resolve Steam appid -> ITAD game id (cached). Raises RateLimitError."""
         if steam_appid in self._id_cache:
             return self._id_cache[steam_appid]
-
         if not self.is_configured():
             return None
 
+        url = f"{ITAD_BASE}/games/lookup/v1?{urlencode({'key': self.api_key, 'appid': int(steam_appid)})}"
         try:
-            # Use ITAD's lookup endpoint: shop ID by Steam appid
-            url = (
-                f"{ITAD_BASE}/games/lookup/v1"
-                f"?key={quote(self.api_key)}"
-                f"&shop={STEAM_SHOP_ID}"
-                f"&shopId=app%2F{steam_appid}"
-            )
             data = self._fetch_json(url)
-
-            # Response: {"game": {"id": "...", "title": "...", ...}, "found": true}
-            if isinstance(data, dict) and data.get("found"):
-                game = data.get("game", {})
-                itad_id = game.get("id")
-                if itad_id:
-                    self._id_cache[steam_appid] = str(itad_id)
-                    return str(itad_id)
-
-            self._id_cache[steam_appid] = None
+        except RequestFailedError as err:
+            logger.warning("ITAD lookup failed for appid %d: %s", steam_appid, err)
             return None
 
-        except (RequestFailedError, RateLimitError) as e:
-            logger.warning("ITAD lookup failed for appid %d: %s", steam_appid, e)
-            return None
-        except Exception as e:
-            logger.error("ITAD lookup unexpected error for appid %d: %s", steam_appid, e)
-            return None
+        itad_id: Optional[str] = None
+        if isinstance(data, dict) and data.get("found"):
+            game = data.get("game") or {}
+            if isinstance(game, dict) and game.get("id"):
+                itad_id = str(game["id"])
+        self._id_cache[steam_appid] = itad_id
+        return itad_id
 
-    def lookup_itad_ids_batch(self, steam_appids: List[int]) -> Dict[int, Optional[str]]:
-        """Lookup ITAD IDs for multiple Steam appids (sequential with cache)."""
-        results: Dict[int, Optional[str]] = {}
-        for appid in steam_appids:
-            results[appid] = self.lookup_itad_id(appid)
-        return results
-
-    # ── Price History ────────────────────────────────────────────────────
+    @staticmethod
+    def parse_history(raw: Any) -> List[Dict[str, Any]]:
+        if not isinstance(raw, list):
+            return []
+        history: List[Dict[str, Any]] = []
+        for entry in raw:
+            if not isinstance(entry, dict):
+                continue
+            ts = entry.get("timestamp")
+            deal = entry.get("deal") or {}
+            if not isinstance(deal, dict):
+                continue
+            price_obj = deal.get("price") or {}
+            regular_obj = deal.get("regular") or {}
+            price = price_obj.get("amount") if isinstance(price_obj, dict) else None
+            regular = regular_obj.get("amount") if isinstance(regular_obj, dict) else None
+            currency = price_obj.get("currency") if isinstance(price_obj, dict) else None
+            if ts is None or price is None:
+                continue
+            try:
+                parsed_price = round(float(price), 2)
+                parsed_regular = round(float(regular), 2) if regular is not None else None
+                cut = int(deal.get("cut") or 0)
+            except (TypeError, ValueError):
+                continue
+            row: Dict[str, Any] = {
+                "timestamp": str(ts),
+                "price": parsed_price,
+                "regular_price": parsed_regular,
+                "discount_percent": max(0, min(cut, 99)),
+                "source": "itad",
+            }
+            if currency:
+                row["currency"] = str(currency).upper()[:6]
+            history.append(row)
+        history.sort(key=lambda item: item["timestamp"])
+        return history
 
     def fetch_price_history(
         self,
@@ -110,117 +128,44 @@ class ITADHistoryProvider:
         country: str = "US",
     ) -> List[Dict[str, Any]]:
         """
-        Fetch real price history for a Steam game from ITAD.
+        Fetch Steam price history for a game from ITAD.
 
-        Returns a sorted list of price change events:
-        [
-            {"timestamp": "2025-09-15T00:00:00Z", "price": 59.99, "regular_price": 59.99, "discount": 0},
-            {"timestamp": "2025-10-28T10:00:00Z", "price": 19.99, "regular_price": 59.99, "discount": 67},
-            ...
-        ]
+        Returns rows sorted oldest first:
+        {"timestamp", "price", "regular_price", "discount_percent", "currency", "source": "itad"}
+
+        RateLimitError is propagated so the caller can stop the whole batch.
         """
         if not self.is_configured():
             return []
+
+        country_code = str(country or "US").upper()[:2]
+        cache_key = f"{steam_appid}:{country_code}"
+        cached = self._history_cache.get(cache_key)
+        if cached and time.monotonic() - cached[0] < HISTORY_CACHE_SECONDS:
+            return list(cached[1])
 
         itad_id = self.lookup_itad_id(steam_appid)
         if not itad_id:
             return []
 
+        since = (datetime.now(timezone.utc) - timedelta(days=months * 30)).strftime("%Y-%m-%dT00:00:00Z")
+        params = {
+            "key": self.api_key,
+            "id": itad_id,
+            "country": country_code,
+            "shops": str(STEAM_SHOP_ID),
+            "since": since,
+        }
+        url = f"{ITAD_BASE}/games/history/v2?{urlencode(params)}"
         try:
-            since = (datetime.now(timezone.utc) - timedelta(days=months * 30)).strftime("%Y-%m-%dT00:00:00Z")
-
-            params = {
-                "key": self.api_key,
-                "id": itad_id,
-                "country": country.upper()[:2],
-                "since": since,
-            }
-            url = f"{ITAD_BASE}/games/history/v2?{urlencode(params)}&shops[]={STEAM_SHOP_ID}"
-
             raw = self._fetch_json(url)
-
-            if not isinstance(raw, list):
-                logger.warning("ITAD history: unexpected response type for %s", itad_id)
-                return []
-
-            # Parse and normalize
-            history: List[Dict[str, Any]] = []
-            for entry in raw:
-                ts = entry.get("timestamp")
-                deal = entry.get("deal", {})
-                price_obj = deal.get("price", {})
-                regular_obj = deal.get("regular", {})
-
-                price = price_obj.get("amount")
-                regular = regular_obj.get("amount")
-                cut = deal.get("cut", 0)
-
-                if ts is None or price is None:
-                    continue
-
-                history.append({
-                    "timestamp": ts,
-                    "price": round(float(price), 2),
-                    "regular_price": round(float(regular), 2) if regular is not None else None,
-                    "discount_percent": int(cut) if cut else 0,
-                    "source": "itad",
-                })
-
-            # Sort chronologically (oldest first)
-            history.sort(key=lambda h: h["timestamp"])
-
-            return history
-
-        except (RequestFailedError, RateLimitError) as e:
-            logger.warning("ITAD history fetch failed for appid %d: %s", steam_appid, e)
-            return []
-        except Exception as e:
-            logger.error("ITAD history unexpected error for appid %d: %s", steam_appid, e)
+        except RequestFailedError as err:
+            logger.warning("ITAD history fetch failed for appid %d: %s", steam_appid, err)
             return []
 
-    # ── History Low (separate endpoint) ─────────────────────────────────
+        history = self.parse_history(raw)
+        self._history_cache[cache_key] = (time.monotonic(), history)
+        return history
 
-    def fetch_history_low(
-        self,
-        steam_appids: List[int],
-        country: str = "US",
-    ) -> Dict[int, Optional[Dict[str, Any]]]:
-        """
-        Fetch all-time historical low price from ITAD for multiple games.
 
-        Returns: {appid: {"price": X, "timestamp": "...", "shop": "Steam"} or None}
-        """
-        if not self.is_configured():
-            return {}
-
-        # Build ITAD IDs list
-        itad_to_steam: Dict[str, int] = {}
-        for appid in steam_appids:
-            itad_id = self.lookup_itad_id(appid)
-            if itad_id:
-                itad_to_steam[itad_id] = appid
-
-        if not itad_to_steam:
-            return {}
-
-        results: Dict[int, Optional[Dict[str, Any]]] = {}
-
-        # ITAD History Low is per-game, query each
-        for itad_id, appid in itad_to_steam.items():
-            try:
-                params = {
-                    "key": self.api_key,
-                    "country": country.upper()[:2],
-                }
-                # POST endpoint — but we use GET variant
-                url = f"{ITAD_BASE}/games/historylow/v1?{urlencode(params)}&shops[]={STEAM_SHOP_ID}"
-
-                # This is a POST endpoint, but we can try with body
-                # For simplicity, use the already-fetched CheapShark ATL as fallback
-                results[appid] = None
-
-            except Exception as e:
-                logger.warning("ITAD history low failed for appid %d: %s", appid, e)
-                results[appid] = None
-
-        return results
+__all__ = ["ITADHistoryProvider", "RateLimitError"]

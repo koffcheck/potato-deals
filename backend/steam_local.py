@@ -93,18 +93,18 @@ def detect_steam_region() -> Optional[str]:
             continue
 
         # Look for country code in config.vdf (WebStorage or ConnectCache)
+        # Key is case-insensitive, the value must be an upper-case ISO country
+        # code; otherwise any two-letter string (e.g. "en") would match.
         country_match = re.search(
-            r'"(?:country|CountryCode|WebStorage)"[^{]*?"([A-Z]{2})"',
-            text, re.IGNORECASE
+            r'"(?i:country|countrycode)"\s+"([A-Z]{2})"',
+            text,
         )
         if country_match:
-            code = country_match.group(1).upper()
+            code = country_match.group(1)
             region = country_to_region.get(code)
             if region:
                 return region
-            # If country code is 2 letters and in our store mapping, use directly
-            if len(code) == 2:
-                return code.lower()
+            return code.lower()
 
         # Fallback: derive from language setting
         lang_match = re.search(r'"language"\s+"(\w+)"', text, re.IGNORECASE)

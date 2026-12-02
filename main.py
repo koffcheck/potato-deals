@@ -10,10 +10,12 @@ from typing import Any, Dict, List, Optional
 
 
 class Plugin:
-    service: Any
-    _startup_error: Optional[str]
-    _startup_traceback: str
-    _storage_dir: str
+    # Class-level defaults so calls that arrive before _main() finishes get a
+    # clean "backend_not_ready" instead of an AttributeError.
+    service: Any = None
+    _startup_error: Optional[str] = None
+    _startup_traceback: str = ""
+    _storage_dir: str = ""
 
     def _safe_remove_file(self, path: str) -> None:
         try:
@@ -108,7 +110,11 @@ class Plugin:
             legacy_names.discard(current_name)
 
         target_file = os.path.join(storage_dir, "potato_data.json")
-        for entry in os.listdir(parent_dir):
+        try:
+            entries = os.listdir(parent_dir)
+        except OSError:
+            return
+        for entry in entries:
             if entry.lower() not in legacy_names:
                 continue
             candidate_dir = os.path.join(parent_dir, entry)
@@ -268,32 +274,22 @@ class Plugin:
         pass
 
     def _dispatch_action(self, action: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        if action == "get_startup_error":
+            return {
+                "error": self._startup_error or (None if self.service is not None else "backend_not_ready"),
+                "traceback": self._startup_traceback if self._startup_error else "",
+                "storage_dir": self._storage_dir,
+            }
         if self._startup_error:
-            if action == "get_startup_error":
-                return {
-                    "error": self._startup_error,
-                    "traceback": self._startup_traceback,
-                    "storage_dir": self._storage_dir,
-                }
             raise RuntimeError(self._startup_error)
         if self.service is None:
             raise RuntimeError("backend_not_ready")
-        if action == "ping":
-            return self.service.ping()
         if action == "get_bootstrap":
             return self.service.get_bootstrap()
         if action == "get_sales_events":
             return self.service.get_sales_events()
-        if action == "get_settings":
-            return self.service.get_settings()
         if action == "save_settings":
             return self.service.save_settings(payload.get("patch", {}))
-        if action == "set_settings":
-            return self.service.set_settings(payload.get("patch", {}))
-        if action == "get_manual_list":
-            return self.service.get_manual_list()
-        if action == "set_manual_list":
-            return self.service.set_manual_list(str(payload.get("manual_wishlist") or ""))
         if action == "sync_wishlist":
             return self.service.sync_wishlist(
                 mode=payload.get("mode"),
@@ -344,18 +340,11 @@ class Plugin:
                 query=str(payload.get("query") or ""),
                 history=payload.get("history"),
             )
-        if action == "get_startup_error":
-            return {
-                "error": None,
-                "traceback": "",
-                "storage_dir": self._storage_dir,
-            }
         raise ValueError("unknown_action")
 
     async def _run_dispatch(self, action: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         # Run synchronous (blocking HTTP / disk) work in a thread pool so the
         # Decky asyncio event loop stays responsive while network I/O is in progress.
-        import asyncio
         return await asyncio.to_thread(self._dispatch_action, action, payload)
 
     async def _safe(self, action: str, payload: Optional[Dict[str, Any]]) -> Dict[str, Any]:

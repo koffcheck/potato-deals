@@ -1,10 +1,11 @@
 import copy
+import glob
 import json
 import os
 import tempfile
 import threading
 from datetime import datetime, timezone
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 
 def utc_now_iso() -> str:
@@ -22,7 +23,6 @@ def default_data() -> Dict[str, Any]:
             "steam_api_key": "",
             "wishlist_api_mode": "auto",
             "manual_wishlist": "",
-            "auto_refresh_minutes": 60,
             "discount_notify_threshold": 50,
             "view_mode": "compact",
             "sort_mode": "wishlist",
@@ -50,13 +50,32 @@ def default_data() -> Dict[str, Any]:
     }
 
 
+MAX_BACKUPS = 3
+
+
+class StorageWriteError(OSError):
+    """Raised when the data file could not be written."""
+
+
 class DataStore:
     def __init__(self, base_dir: str, filename: str = "potato_data.json") -> None:
         self.base_dir = base_dir
         self.filename = filename
         self.file_path = os.path.join(base_dir, filename)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._ensure_storage()
+
+    def _backup_paths(self) -> list:
+        paths = glob.glob(f"{glob.escape(self.file_path)}.*.bak")
+        paths.sort(key=lambda path: os.path.getmtime(path) if os.path.exists(path) else 0, reverse=True)
+        return paths
+
+    def _prune_backups(self) -> None:
+        for stale in self._backup_paths()[MAX_BACKUPS:]:
+            try:
+                os.remove(stale)
+            except OSError:
+                pass
 
     def _backup_current_file(self, reason: str) -> None:
         if not os.path.exists(self.file_path):
@@ -67,6 +86,21 @@ class DataStore:
             os.replace(self.file_path, backup_path)
         except OSError:
             pass
+        self._prune_backups()
+
+    def _read_json(self, path: str) -> Any:
+        with open(path, "r", encoding="utf-8") as handle:
+            return json.load(handle)
+
+    def _restore_from_backup(self) -> Optional[Dict[str, Any]]:
+        for path in self._backup_paths():
+            try:
+                raw = self._read_json(path)
+            except (OSError, ValueError):
+                continue
+            if isinstance(raw, dict):
+                return raw
+        return None
 
     def _ensure_storage(self) -> None:
         try:
@@ -79,7 +113,7 @@ class DataStore:
             self._ensure_file()
 
     def _ensure_file(self) -> None:
-        os.makedirs(self.base_dir, exist_ok=True)
+        os.makedirs(self.base_dir, mode=0o700, exist_ok=True)
         # Clean stale temp file left from an interrupted previous write.
         temp_path = f"{self.file_path}.tmp"
         if os.path.exists(temp_path):
@@ -94,14 +128,26 @@ class DataStore:
             except OSError:
                 pass
         if not os.path.exists(self.file_path):
-            self._atomic_write(default_data())
+            self._atomic_write(self._restore_from_backup() or default_data())
 
     def _atomic_write(self, data: Dict[str, Any]) -> None:
-        os.makedirs(self.base_dir, exist_ok=True)
+        os.makedirs(self.base_dir, mode=0o700, exist_ok=True)
         temp_path = f"{self.file_path}.tmp"
-        with open(temp_path, "w", encoding="utf-8") as handle:
+        # 0600: the file holds Steam / ITAD API keys.
+        fd = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(data, handle, ensure_ascii=False, indent=2)
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(temp_path, self.file_path)
+        try:
+            dir_fd = os.open(self.base_dir, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
 
     def _merge_defaults(self, data: Dict[str, Any]) -> Dict[str, Any]:
         merged = default_data()
@@ -116,20 +162,31 @@ class DataStore:
 
     def load(self) -> Dict[str, Any]:
         with self._lock:
+            raw: Any = None
             try:
-                with open(self.file_path, "r", encoding="utf-8") as handle:
-                    raw = json.load(handle)
-                if not isinstance(raw, dict):
-                    self._backup_current_file("invalid_root")
-                    raw = default_data()
-                    try:
-                        self._atomic_write(raw)
-                    except OSError:
-                        pass
-            except (FileNotFoundError, json.JSONDecodeError, OSError):
-                if os.path.exists(self.file_path):
-                    self._backup_current_file("corrupt")
+                raw = self._read_json(self.file_path)
+            except FileNotFoundError:
+                raw = self._restore_from_backup() or default_data()
+                try:
+                    self._atomic_write(raw)
+                except OSError:
+                    pass
+            except (ValueError, UnicodeDecodeError):
+                # Genuinely corrupted content: keep a copy and recover.
+                self._backup_current_file("corrupt")
+                raw = self._restore_from_backup() or default_data()
+                try:
+                    self._atomic_write(raw)
+                except OSError:
+                    pass
+            except OSError:
+                # Temporary read problem (permissions, I/O). Do NOT treat the file
+                # as corrupt: leave it alone and work with defaults for now.
                 raw = default_data()
+
+            if not isinstance(raw, dict):
+                self._backup_current_file("invalid_root")
+                raw = self._restore_from_backup() or default_data()
                 try:
                     self._atomic_write(raw)
                 except OSError:
@@ -143,6 +200,6 @@ class DataStore:
             normalized["meta"]["updated_at"] = utc_now_iso()
             try:
                 self._atomic_write(normalized)
-            except OSError:
-                pass
+            except OSError as err:
+                raise StorageWriteError("storage_write_failed") from err
             return copy.deepcopy(normalized)

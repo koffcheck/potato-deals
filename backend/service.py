@@ -1,7 +1,10 @@
 import logging
+import threading
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Tuple, cast
+from typing import Any, Dict, Iterator, List, Optional, Tuple, cast
 
+from .http_utils import RateLimitError
 from .itad_provider import ITADHistoryProvider
 from .providers import (
     ExchangeRateProvider,
@@ -11,10 +14,15 @@ from .providers import (
     store_country_from_region,
 )
 from .steam_local import detect_steam_id, detect_steam_region
-from .store import DataStore, utc_now_iso
+from .store import DataStore, StorageWriteError, utc_now_iso
 from .wishlist import WishlistProvider
 
 logger = logging.getLogger("potato_deals.service")
+
+# Per-game fields that only the user changes; a background refresh must never
+# overwrite them with its older snapshot.
+USER_CACHE_FIELDS = ("pinned", "notify_enabled")
+SYNTHETIC_SOURCES = {"synthetic_baseline", "current_snapshot"}
 
 
 class PotatoDealsService:
@@ -25,16 +33,47 @@ class PotatoDealsService:
         self.wishlist_provider = WishlistProvider()
         self.exchange_provider = ExchangeRateProvider()
         self.itad_provider = ITADHistoryProvider()
+        # Guards every load-modify-save sequence on the data file.
+        self._data_lock = threading.RLock()
+        # Only one long network refresh (wishlist sync / price update) at a time.
+        self._refresh_lock = threading.Lock()
 
     def _load(self) -> Dict[str, Any]:
-        data = self.store.load()
-        changed = self._sanitize_state(data)
-        if changed:
-            data = self.store.save(data)
-        return data
+        with self._data_lock:
+            data = self.store.load()
+            changed = self._sanitize_state(data)
+            if changed:
+                try:
+                    data = self.store.save(data)
+                except StorageWriteError:
+                    logger.warning("Could not persist sanitized state")
+            return data
 
     def _save(self, data: Dict[str, Any]) -> Dict[str, Any]:
-        return self.store.save(data)
+        with self._data_lock:
+            return self.store.save(data)
+
+    @contextmanager
+    def _mutate(self) -> Iterator[Dict[str, Any]]:
+        """Load fresh data, let the caller change it, save it - atomically."""
+        with self._data_lock:
+            data = self._load()
+            yield data
+            self._save(data)
+
+    def _view_payload(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "settings": data["settings"],
+            "meta": data["meta"],
+            "rates_cache": data["rates_cache"],
+            "games": [self._build_game_view(game, data) for game in data["wishlist"]],
+            "sales": {},
+        }
+
+    def _busy_payload(self) -> Dict[str, Any]:
+        payload = self._view_payload(self._load())
+        payload["busy"] = True
+        return payload
 
     def _sanitize_state(self, data: Dict[str, Any]) -> bool:
         changed = False
@@ -255,14 +294,21 @@ class PotatoDealsService:
         return [quote]
 
     def _next_sale_window(self, now: datetime) -> Tuple[str, datetime]:
+        # Approximate seasonal Steam sales (start month, day, length in days).
+        # Real dates move by a few days each year; this is only a hint.
         calendar = [
-            ("Spring Sale", 3, 14),
-            ("Summer Sale", 6, 27),
-            ("Autumn Sale", 11, 26),
-            ("Winter Sale", 12, 19),
+            ("Spring Sale", 3, 13, 8),
+            ("Summer Sale", 6, 25, 14),
+            ("Autumn Sale", 11, 25, 8),
+            ("Winter Sale", 12, 18, 15),
         ]
         candidates: List[Tuple[str, datetime]] = []
-        for name, month, day in calendar:
+        for name, month, day, length in calendar:
+            for year in (now.year - 1, now.year, now.year + 1):
+                start = datetime(year, month, day, tzinfo=timezone.utc)
+                end = start + timedelta(days=length)
+                if start <= now < end:
+                    return name, start  # sale is running right now
             dt = datetime(now.year, month, day, tzinfo=timezone.utc)
             if dt < now:
                 dt = datetime(now.year + 1, month, day, tzinfo=timezone.utc)
@@ -367,7 +413,11 @@ class PotatoDealsService:
         next_sale_name, next_sale_dt = self._next_sale_window(now)
 
         current = game_cache.get("current") or {}
-        history = game_cache.get("history") or []
+        history = [
+            point
+            for point in (game_cache.get("history") or [])
+            if isinstance(point, dict) and str(point.get("source", "")) not in SYNTHETIC_SOURCES
+        ]
         last_sale = game_cache.get("last_sale")
         probability = 35
         reason = "baseline"
@@ -456,13 +506,6 @@ class PotatoDealsService:
 
         if key == "manual_wishlist":
             return str(value or "")
-
-        if key == "auto_refresh_minutes":
-            try:
-                minutes = int(value)
-            except (TypeError, ValueError):
-                return 60
-            return min(max(minutes, 5), 24 * 60)
 
         if key == "discount_notify_threshold":
             try:
@@ -621,7 +664,25 @@ class PotatoDealsService:
         }
 
     def _seed_prices_from_wishlist_hints(self, data: Dict[str, Any], raw_games: List[Dict[str, Any]]) -> None:
-        pass
+        """Show a price right away for games we have never priced, using the
+        price that came with the wishlist itself. A real refresh replaces it."""
+        region = self._get_region(data)
+        for game in raw_games:
+            if not isinstance(game, dict):
+                continue
+            try:
+                appid = int(game.get("appid", 0))
+            except (TypeError, ValueError):
+                continue
+            hint = self._normalize_price_hint(game.get("wishlist_price"), "USD")
+            if appid <= 0 or not hint or not game.get("wishlist_price", {}).get("currency"):
+                continue
+            entry = data["price_cache"].setdefault(build_price_cache_key(appid, region), {})
+            if entry.get("current"):
+                continue
+            hint["retrieved_at"] = utc_now_iso()
+            hint["from_wishlist"] = True
+            entry["current"] = hint
 
     def _build_game_view(self, game: Dict[str, Any], data: Dict[str, Any]) -> Dict[str, Any]:
         settings = data["settings"]
@@ -654,13 +715,16 @@ class PotatoDealsService:
         
         history_preview, history_source = self._select_verified_history_6m(cache, region)
         history_preview = history_preview[-80:] if history_preview else []
-        all_time_low = self._build_low_from_history(history_preview)
+        real_history = [
+            point for point in history_preview if str(point.get("source", "")) not in SYNTHETIC_SOURCES
+        ]
+        all_time_low = self._build_low_from_history(real_history)
         if all_time_low is None:
             # Fallback to cache-stored ATL (from CheapShark or previous tracking)
             cached_atl = cache.get("all_time_low")
             if isinstance(cached_atl, dict) and cached_atl.get("price") is not None:
                 all_time_low = cached_atl
-        all_time_high = self._build_high_from_history(history_preview)
+        all_time_high = self._build_high_from_history(real_history)
         if all_time_high is None:
             cached_ath = cache.get("all_time_high")
             if isinstance(cached_ath, dict) and cached_ath.get("price") is not None:
@@ -707,7 +771,15 @@ class PotatoDealsService:
         if is_released is None:
             is_released = True
         store_url = store_url or f"https://store.steampowered.com/app/{appid}/"
-        all_time_low_verified = all_time_low is not None
+        all_time_low_verified = all_time_low is not None and (
+            len(real_history) >= 2 or bool(cache.get("all_time_low_verified"))
+        )
+        # Compare the chart's currency with the store currency of the current
+        # price (not with the display currency, which is a conversion).
+        history_currency = history_preview[-1].get("currency") if history_preview else None
+        currency_mismatch = bool(
+            history_currency and source_currency and str(history_currency).upper() != str(source_currency).upper()
+        )
 
         return {
             "appid": appid,
@@ -742,8 +814,8 @@ class PotatoDealsService:
             "is_released": is_released,
             "capsule_url": capsule_url,
             "store_url": store_url,
-            "price_data_consistent": bool(current.get("price_data_consistent", True)) and (not history_preview or history_preview[-1].get("currency") == target_currency),
-            "price_data_error": current.get("price_data_error") or ("currency_mismatch" if history_preview and history_preview[-1].get("currency") != target_currency else None),
+            "price_data_consistent": bool(current.get("price_data_consistent", True)) and not currency_mismatch,
+            "price_data_error": current.get("price_data_error") or ("currency_mismatch" if currency_mismatch else None),
         }
 
     def get_sales_events(self) -> Dict[str, Any]:
@@ -758,223 +830,133 @@ class PotatoDealsService:
             }
 
     def get_bootstrap(self) -> Dict[str, Any]:
-        data = self._load()
+        with self._data_lock:
+            data = self._load()
+            settings = data.get("settings", {})
+            meta = data.get("meta", {})
+            changed = False
 
-        settings = data.get("settings", {})
-        steam_id = settings.get("steam_id", "")
-        if not steam_id or not str(steam_id).strip():
-            detected = detect_steam_id()
-            if detected:
-                settings["steam_id"] = detected
-                data["settings"] = settings
-                self._save(data)
-
-        region = settings.get("region", "")
-        if not region or region == "us":
-            detected_region = detect_steam_region()
-            if detected_region:
-                settings["region"] = detected_region
-                data["settings"] = settings
-                self._save(data)
-
-        # NOTE: currency rates and sales events are intentionally NOT fetched here.
-        # Fetching them on every panel open was a major source of first-open hangs
-        # (up to 2+ minutes on slow networks). Rates are loaded lazily via
-        # update_currency_rates(); sales are fetched by the frontend when it switches
-        # to the Sales tab (separate get_sales_events action).
-        games = [self._build_game_view(game, data) for game in data["wishlist"]]
-        return {
-            "settings": data["settings"],
-            "meta": data["meta"],
-            "rates_cache": data["rates_cache"],
-            "games": games,
-            "sales": {},
-        }
-
-    def ping(self) -> Dict[str, Any]:
-        return {"ok": True}
-
-    def get_settings(self) -> Dict[str, Any]:
-        data = self._load()
-        return {"settings": data.get("settings", {})}
-
-    def set_settings(self, patch: Dict[str, Any]) -> Dict[str, Any]:
-        return self.save_settings(patch)
-
-    def get_manual_list(self) -> Dict[str, Any]:
-        data = self._load()
-        return {"manual_wishlist": str(data.get("settings", {}).get("manual_wishlist", ""))}
-
-    def set_manual_list(self, manual_wishlist: str) -> Dict[str, Any]:
-        return self.save_settings({"manual_wishlist": str(manual_wishlist or "")})
-
-    def save_settings(self, patch: Dict[str, Any]) -> Dict[str, Any]:
-        data = self._load()
-        for key, value in patch.items():
-            if key in data["settings"]:
-                data["settings"][key] = self._normalize_setting_value(key, value)
-        self._save(data)
-        return {"ok": True}
-
-    def sync_wishlist(
-        self,
-        mode: Optional[str] = None,
-        steam_id: Optional[str] = None,
-        steam_api_key: Optional[str] = None,
-        wishlist_api_mode: Optional[str] = None,
-        manual_wishlist: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        data = self._load()
-        settings = data["settings"]
-
-        if mode is not None:
-            settings["wishlist_mode"] = self._normalize_setting_value("wishlist_mode", mode)
-        if steam_id is not None:
-            settings["steam_id"] = self._normalize_setting_value("steam_id", steam_id)
-        if steam_api_key is not None:
-            settings["steam_api_key"] = self._normalize_setting_value("steam_api_key", steam_api_key)
-        if wishlist_api_mode is not None:
-            settings["wishlist_api_mode"] = self._normalize_setting_value(
-                "wishlist_api_mode", wishlist_api_mode.strip().lower()
-            )
-        if manual_wishlist is not None:
-            settings["manual_wishlist"] = manual_wishlist
-
-        active_mode = settings.get("wishlist_mode", "steam")
-        raw_games: List[Dict[str, Any]] = []
-        if active_mode == "manual":
-            games, status = self.wishlist_provider.parse_manual_wishlist(settings.get("manual_wishlist", ""))
-            raw_games = [game for game in games if isinstance(game, dict)]
-        else:
-            active_steam_id = settings.get("steam_id", "").strip()
-            if not active_steam_id:
+            steam_id = settings.get("steam_id", "")
+            if not steam_id or not str(steam_id).strip():
                 detected = detect_steam_id()
                 if detected:
-                    active_steam_id = detected
                     settings["steam_id"] = detected
+                    changed = True
 
-            games, status = self.wishlist_provider.fetch_wishlist(
-                steam_id=active_steam_id,
-                steam_api_key=settings.get("steam_api_key", ""),
-                api_mode=settings.get("wishlist_api_mode", "auto"),
-            )
-            raw_games = [game for game in games if isinstance(game, dict)]
+            # Auto-detect the store region only until the user picks one
+            # (the default "us" is indistinguishable from a deliberate choice otherwise).
+            region = settings.get("region", "")
+            if not region or (region == "us" and not meta.get("region_user_set")):
+                detected_region = detect_steam_region()
+                if detected_region and detected_region != region:
+                    settings["region"] = detected_region
+                    changed = True
 
-        normalized_games: List[Dict[str, Any]] = []
-        seen_ids = set()
-        for fallback_order, raw_game in enumerate(raw_games, start=1):
-            normalized = self._normalize_wishlist_game(raw_game, fallback_order)
-            if not normalized:
-                continue
-            appid = int(normalized["appid"])
-            if appid in seen_ids:
-                continue
-            seen_ids.add(appid)
-            normalized_games.append(normalized)
-        games = normalized_games
-
-        auto_price_error = ""
-        if status == "ok":
-            existing_cache = data["price_cache"]
-            valid_ids = {str(game["appid"]) for game in games}
-            filtered_cache: Dict[str, Any] = {}
-            for key, value in existing_cache.items():
-                appid = self._extract_appid_from_cache_key(key)
-                if appid is None:
-                    continue
-                if str(appid) in valid_ids:
-                    filtered_cache[key] = value
-            data["price_cache"] = filtered_cache
-            data["alerts"] = {
-                str(appid): value
-                for appid, value in data.get("alerts", {}).items()
-                if str(appid) in valid_ids
-            }
-            data["wishlist"] = games
-            data["meta"]["wishlist_last_sync"] = utc_now_iso()
-            self._seed_prices_from_wishlist_hints(data, raw_games)
-
-            # Try to populate current prices right after successful sync,
-            # so cards are not empty on first open.
-            try:
-                appids = [int(game["appid"]) for game in data["wishlist"]]
-                region = self._get_region(data)
-                summary = self.price_provider.update_prices(appids, region, data["price_cache"])
-                title_map = summary.get("titles", {}) if isinstance(summary, dict) else {}
-                for game in data["wishlist"]:
-                    appid = int(game.get("appid", 0))
-                    if appid <= 0:
-                        continue
-                    if game.get("title", "").startswith("App "):
-                        hinted = title_map.get(appid)
-                        if hinted:
-                            game["title"] = hinted
-                data["meta"]["price_last_sync"] = utc_now_iso()
-            except Exception as err:
-                # Keep sync successful even if price update is temporarily unavailable.
-                auto_price_error = f"auto_price_update_failed:{err.__class__.__name__}:{err}"
-
-        saved = self._save(data)
-
-        # Build the response from already-loaded data instead of calling get_bootstrap()
-        # again. The double get_bootstrap() call was adding a full extra round-trip
-        # (including sales network fetch) after every wishlist sync.
-        games = [self._build_game_view(game, data) for game in data["wishlist"]]
-        bootstrap = {
-            "settings": data["settings"],
-            "meta": data["meta"],
-            "rates_cache": data["rates_cache"],
-            "games": games,
-            "sales": {},
-            "sync_status": status,
-            "wishlist_count": len(saved["wishlist"]),
-        }
-        detail = str(getattr(self.wishlist_provider, "last_error_detail", "") or "").strip()
-        if status != "ok" and detail:
-            bootstrap["sync_status_detail"] = detail
-        elif auto_price_error:
-            bootstrap["sync_status_detail"] = auto_price_error
-        return bootstrap
-
-    def update_prices(self) -> Dict[str, Any]:
-        data = self._load()
-        appids = [int(game["appid"]) for game in data["wishlist"]]
-        region = self._get_region(data)
-
-        summary = self.price_provider.update_prices(appids, region, data["price_cache"])
-        title_map = summary.get("titles", {}) if isinstance(summary, dict) else {}
-
-        for game in data["wishlist"]:
-            game_cache = self._resolve_game_cache(data, int(game["appid"]), region)
-            current = (game_cache or {}).get("current") or {}
-            current_title = current.get("title")
-            fallback_title = title_map.get(int(game["appid"]))
-            best_title = current_title or fallback_title
-            if best_title and game.get("title", "").startswith("App "):
-                game["title"] = best_title
-
-        data["meta"]["price_last_sync"] = utc_now_iso()
-
-        # ── ITAD: fetch real price history for charts ───────────────────
-        itad_key = str(data.get("settings", {}).get("itad_api_key", "") or "").strip()
-        if itad_key:
-            self.itad_provider.api_key = itad_key
-            itad_country = self._itad_country_from_region(region)
-            for game in data["wishlist"]:
-                appid = int(game["appid"])
-                game_cache = self._resolve_game_cache(data, appid, region)
-                if game_cache is None:
-                    continue
+            if changed:
                 try:
-                    itad_history = self.itad_provider.fetch_price_history(appid, months=6, country=itad_country)
-                    if isinstance(itad_history, list) and len(itad_history) >= 2:
-                        game_cache["itad_history"] = itad_history
-                        game_cache["itad_country"] = itad_country
-                        game_cache["history_source"] = "itad"
-                        logger.info("ITAD history: %d points for appid %d", len(itad_history), appid)
-                except Exception as e:
-                    logger.warning("ITAD history fetch failed for %d: %s", appid, e)
+                    data = self._save(data)
+                except StorageWriteError:
+                    logger.warning("Could not persist detected Steam ID / region")
 
+            # NOTE: currency rates and sales events are intentionally NOT fetched here.
+            # Fetching them on every panel open caused first-open hangs on slow networks.
+            payload = self._view_payload(data)
+            payload["refresh_running"] = self._refresh_lock.locked()
+            return payload
+
+    def save_settings(self, patch: Dict[str, Any]) -> Dict[str, Any]:
+        if not isinstance(patch, dict):
+            raise ValueError("invalid_settings_patch")
+        with self._mutate() as data:
+            for key, value in patch.items():
+                if key in data["settings"]:
+                    data["settings"][key] = self._normalize_setting_value(key, value)
+            if "region" in patch:
+                data["meta"]["region_user_set"] = True
+        return {"ok": True}
+
+    def _commit_price_refresh(
+        self,
+        work_cache: Dict[str, Any],
+        appids: List[int],
+        title_map: Dict[int, str],
+        notify: bool,
+    ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+        """Merge a refreshed price cache into the latest saved data."""
+        wanted = {int(appid) for appid in appids}
+        notifications: List[Dict[str, Any]] = []
+        with self._mutate() as data:
+            current_ids = {int(game.get("appid", 0)) for game in data["wishlist"]}
+            for key, work_entry in work_cache.items():
+                appid = self._extract_appid_from_cache_key(key)
+                if appid is None or appid not in wanted or appid not in current_ids:
+                    continue
+                if not isinstance(work_entry, dict):
+                    continue
+                merged = dict(work_entry)
+                fresh_entry = data["price_cache"].get(key)
+                if isinstance(fresh_entry, dict):
+                    for field in USER_CACHE_FIELDS:
+                        if field in fresh_entry:
+                            merged[field] = fresh_entry[field]
+                data["price_cache"][key] = merged
+
+            for game in data["wishlist"]:
+                appid = int(game.get("appid", 0))
+                hinted = title_map.get(appid)
+                if hinted and str(game.get("title", "")).startswith("App "):
+                    game["title"] = hinted
+
+            data["meta"]["price_last_sync"] = utc_now_iso()
+            if notify:
+                notifications = self._collect_notifications(data)
+        return data, notifications
+
+    def _fetch_itad_history(self, work_cache: Dict[str, Any], appids: List[int], region: str, itad_key: str) -> None:
+        if not itad_key:
+            return
+        self.itad_provider.set_api_key(itad_key)
+        itad_country = self._itad_country_from_region(region)
+        for appid in appids:
+            game_cache = work_cache.get(build_price_cache_key(appid, region))
+            if not isinstance(game_cache, dict):
+                continue
+            try:
+                itad_history = self.itad_provider.fetch_price_history(appid, months=6, country=itad_country)
+            except RateLimitError:
+                logger.warning("ITAD rate limit reached; skipping the remaining games")
+                return
+            except Exception as err:  # pragma: no cover - defensive
+                logger.warning("ITAD history fetch failed for %d: %s", appid, err)
+                continue
+            if isinstance(itad_history, list) and len(itad_history) >= 2:
+                game_cache["itad_history"] = itad_history
+                game_cache["itad_country"] = itad_country
+                game_cache["history_source"] = "itad"
+
+    def _refresh_prices(self, notify: bool) -> Tuple[Dict[str, Any], Dict[str, Any], List[Dict[str, Any]]]:
+        """Network part runs on a private copy without holding the data lock."""
+        snapshot = self._load()
+        appids = [int(game["appid"]) for game in snapshot["wishlist"]]
+        region = self._get_region(snapshot)
+        work_cache = snapshot["price_cache"]
+
+        summary = self.price_provider.update_prices(appids, region, work_cache)
+        title_map = summary.get("titles", {}) if isinstance(summary, dict) else {}
+        for appid in appids:
+            entry = work_cache.get(build_price_cache_key(appid, region)) or {}
+            title = (entry.get("current") or {}).get("title")
+            if title and appid not in title_map:
+                title_map[appid] = title
+
+        itad_key = str(snapshot.get("settings", {}).get("itad_api_key", "") or "").strip()
+        self._fetch_itad_history(work_cache, appids, region, itad_key)
+
+        data, notifications = self._commit_price_refresh(work_cache, appids, title_map, notify)
+        return data, summary, notifications
+
+    def _collect_notifications(self, data: Dict[str, Any]) -> List[Dict[str, Any]]:
+        region = self._get_region(data)
         notifications: List[Dict[str, Any]] = []
         threshold = int(data["settings"].get("discount_notify_threshold", 50))
         alerts = data.get("alerts", {})
@@ -1000,8 +982,26 @@ class PotatoDealsService:
                         )
                         cache["last_notified_discount_signature"] = discount_signature
 
+                # Only announce a historical low backed by real (non-synthetic)
+                # history that actually contains a higher price.
                 low = cache.get("all_time_low") or {}
-                if low and low.get("price") == current.get("price"):
+                real_history = [
+                    point
+                    for point in (cache.get("history") or [])
+                    if isinstance(point, dict) and str(point.get("source", "")) not in SYNTHETIC_SOURCES
+                ]
+                has_higher_point = any(
+                    isinstance(point.get("price"), (int, float))
+                    and isinstance(low.get("price"), (int, float))
+                    and point["price"] > low["price"] + 0.01
+                    for point in real_history
+                )
+                if (
+                    low
+                    and cache.get("all_time_low_verified")
+                    and has_higher_point
+                    and low.get("price") == current.get("price")
+                ):
                     low_signature = f"{low.get('price')}:{low.get('timestamp')}"
                     if cache.get("last_notified_low_signature") != low_signature:
                         notifications.append(
@@ -1048,39 +1048,170 @@ class PotatoDealsService:
                     raw_alert["last_trigger_signature"] = alert_signature
             else:
                 raw_alert["last_trigger_signature"] = None
+        return notifications
 
-        self._save(data)
-        bootstrap = self.get_bootstrap()
-        bootstrap["price_update_summary"] = summary
-        bootstrap["notifications"] = notifications
-        return bootstrap
+    def sync_wishlist(
+        self,
+        mode: Optional[str] = None,
+        steam_id: Optional[str] = None,
+        steam_api_key: Optional[str] = None,
+        wishlist_api_mode: Optional[str] = None,
+        manual_wishlist: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        if not self._refresh_lock.acquire(blocking=False):
+            payload = self._busy_payload()
+            payload["sync_status"] = "busy"
+            return payload
+        try:
+            return self._sync_wishlist_locked(mode, steam_id, steam_api_key, wishlist_api_mode, manual_wishlist)
+        finally:
+            self._refresh_lock.release()
+
+    def _sync_wishlist_locked(
+        self,
+        mode: Optional[str],
+        steam_id: Optional[str],
+        steam_api_key: Optional[str],
+        wishlist_api_mode: Optional[str],
+        manual_wishlist: Optional[str],
+    ) -> Dict[str, Any]:
+        with self._mutate() as data:
+            settings = data["settings"]
+            if mode is not None:
+                settings["wishlist_mode"] = self._normalize_setting_value("wishlist_mode", mode)
+            if steam_id is not None:
+                settings["steam_id"] = self._normalize_setting_value("steam_id", steam_id)
+            if steam_api_key is not None:
+                settings["steam_api_key"] = self._normalize_setting_value("steam_api_key", steam_api_key)
+            if wishlist_api_mode is not None:
+                settings["wishlist_api_mode"] = self._normalize_setting_value(
+                    "wishlist_api_mode", wishlist_api_mode.strip().lower()
+                )
+            if manual_wishlist is not None:
+                settings["manual_wishlist"] = self._normalize_setting_value("manual_wishlist", manual_wishlist)
+            if settings.get("wishlist_mode", "steam") != "manual" and not str(settings.get("steam_id", "")).strip():
+                detected = detect_steam_id()
+                if detected:
+                    settings["steam_id"] = detected
+            settings_snapshot = dict(settings)
+
+        # Network part: no lock held.
+        if settings_snapshot.get("wishlist_mode", "steam") == "manual":
+            games, status = self.wishlist_provider.parse_manual_wishlist(settings_snapshot.get("manual_wishlist", ""))
+        else:
+            games, status = self.wishlist_provider.fetch_wishlist(
+                steam_id=str(settings_snapshot.get("steam_id", "")).strip(),
+                steam_api_key=str(settings_snapshot.get("steam_api_key", "")),
+                api_mode=str(settings_snapshot.get("wishlist_api_mode", "auto")),
+            )
+        raw_games = [game for game in games if isinstance(game, dict)]
+
+        normalized_games: List[Dict[str, Any]] = []
+        seen_ids = set()
+        for fallback_order, raw_game in enumerate(raw_games, start=1):
+            normalized = self._normalize_wishlist_game(raw_game, fallback_order)
+            if not normalized:
+                continue
+            appid = int(normalized["appid"])
+            if appid in seen_ids:
+                continue
+            seen_ids.add(appid)
+            normalized_games.append(normalized)
+
+        # Never wipe a user's saved wishlist, prices and alerts because a source
+        # answered with nothing (private profile, retired endpoint, outage).
+        if status == "ok" and not normalized_games:
+            status = "wishlist_empty_or_private"
+
+        auto_price_error = ""
+        if status == "ok":
+            with self._mutate() as data:
+                valid_ids = {str(game["appid"]) for game in normalized_games}
+                data["price_cache"] = {
+                    key: value
+                    for key, value in data["price_cache"].items()
+                    if str(self._extract_appid_from_cache_key(key)) in valid_ids
+                }
+                data["alerts"] = {
+                    str(appid): value
+                    for appid, value in data.get("alerts", {}).items()
+                    if str(appid) in valid_ids
+                }
+                data["wishlist"] = normalized_games
+                data["meta"]["wishlist_last_sync"] = utc_now_iso()
+                self._seed_prices_from_wishlist_hints(data, raw_games)
+
+            # Populate current prices right after a successful sync so cards are not empty.
+            try:
+                self._refresh_prices(notify=False)
+            except StorageWriteError:
+                raise
+            except Exception as err:
+                auto_price_error = f"auto_price_update_failed:{err.__class__.__name__}"
+                logger.warning("Price update after sync failed: %s", err)
+
+        data = self._load()
+        payload = self._view_payload(data)
+        payload["sync_status"] = status
+        payload["wishlist_count"] = len(data["wishlist"])
+        detail = str(getattr(self.wishlist_provider, "last_error_detail", "") or "").strip()
+        if status != "ok" and detail:
+            payload["sync_status_detail"] = detail
+        elif auto_price_error:
+            payload["sync_status_detail"] = auto_price_error
+        return payload
+
+    def update_prices(self) -> Dict[str, Any]:
+        if not self._refresh_lock.acquire(blocking=False):
+            payload = self._busy_payload()
+            payload["price_update_summary"] = {"busy": True}
+            payload["notifications"] = []
+            return payload
+        try:
+            data, summary, notifications = self._refresh_prices(notify=True)
+        finally:
+            self._refresh_lock.release()
+        payload = self._view_payload(data)
+        payload["price_update_summary"] = summary
+        payload["notifications"] = notifications
+        return payload
 
     def update_currency_rates(self, force: bool = False) -> Dict[str, Any]:
-        data = self._load()
-        result = self.exchange_provider.update_rates(data["rates_cache"], force=force)
-        data["rates_cache"] = result["cache"]
-        data["meta"]["rates_last_sync"] = data["rates_cache"].get("updated_at")
-        self._save(data)
-
-        bootstrap = self.get_bootstrap()
-        bootstrap["rates_update"] = {
+        existing = self._load()["rates_cache"]
+        result = self.exchange_provider.update_rates(existing, force=force)
+        with self._mutate() as data:
+            data["rates_cache"] = result["cache"]
+            data["meta"]["rates_last_sync"] = data["rates_cache"].get("updated_at")
+        payload = self._view_payload(data)
+        payload["rates_update"] = {
             "from_cache": result["from_cache"],
             "error": result["error"],
         }
-        return bootstrap
+        return payload
 
     def clear_cache(self) -> Dict[str, Any]:
-        data = self._load()
-        data["price_cache"] = {}
-        data["rates_cache"] = {
-            "base": "USD",
-            "rates": {"USD": 1.0},
-            "updated_at": None,
-        }
-        data["meta"]["price_last_sync"] = None
-        data["meta"]["rates_last_sync"] = None
-        self._save(data)
-        return self.get_bootstrap()
+        if not self._refresh_lock.acquire(blocking=False):
+            return self._busy_payload()
+        try:
+            with self._mutate() as data:
+                # Keep user preferences (pins, notifications) when clearing prices.
+                preserved: Dict[str, Any] = {}
+                for key, entry in data["price_cache"].items():
+                    if isinstance(entry, dict):
+                        kept = {field: entry[field] for field in USER_CACHE_FIELDS if field in entry}
+                        if kept:
+                            preserved[key] = kept
+                data["price_cache"] = preserved
+                data["rates_cache"] = {
+                    "base": "USD",
+                    "rates": {"USD": 1.0},
+                    "updated_at": None,
+                }
+                data["meta"]["price_last_sync"] = None
+                data["meta"]["rates_last_sync"] = None
+        finally:
+            self._refresh_lock.release()
+        return self._view_payload(data)
 
     def set_game_preferences(
         self,
@@ -1088,20 +1219,19 @@ class PotatoDealsService:
         pinned: Optional[bool] = None,
         notify_enabled: Optional[bool] = None,
     ) -> Dict[str, Any]:
-        data = self._load()
-        region = self._get_region(data)
-        key = build_price_cache_key(appid, region)
-        cache_refs = self._iter_app_cache_refs(data, appid)
-        if not cache_refs:
-            cache_refs = [data["price_cache"].setdefault(key, {})]
+        with self._mutate() as data:
+            region = self._get_region(data)
+            key = build_price_cache_key(appid, region)
+            cache_refs = self._iter_app_cache_refs(data, appid)
+            if not cache_refs:
+                cache_refs = [data["price_cache"].setdefault(key, {})]
 
-        for game_cache in cache_refs:
-            if pinned is not None:
-                game_cache["pinned"] = bool(pinned)
-            if notify_enabled is not None:
-                game_cache["notify_enabled"] = bool(notify_enabled)
-        self._save(data)
-        return self.get_bootstrap()
+            for game_cache in cache_refs:
+                if pinned is not None:
+                    game_cache["pinned"] = bool(pinned)
+                if notify_enabled is not None:
+                    game_cache["notify_enabled"] = bool(notify_enabled)
+        return self._view_payload(data)
 
     def set_price_alert(
         self,
@@ -1119,41 +1249,39 @@ class PotatoDealsService:
         if parsed_target <= 0:
             raise ValueError("invalid_alert_price")
 
-        data = self._load()
-        if not any(int(game.get("appid", 0)) == appid for game in data.get("wishlist", [])):
-            raise ValueError("invalid_appid")
-        normalized_currency = str(target_currency or "").upper().strip()
-        if not normalized_currency:
-            raise ValueError("alert_currency_unsupported")
+        with self._mutate() as data:
+            if not any(int(game.get("appid", 0)) == appid for game in data.get("wishlist", [])):
+                raise ValueError("invalid_appid")
+            normalized_currency = str(target_currency or "").upper().strip()
+            if not normalized_currency:
+                raise ValueError("alert_currency_unsupported")
 
-        target_usd = self._convert_to_usd(parsed_target, normalized_currency, data["rates_cache"])
-        if target_usd is None:
-            raise ValueError("alert_currency_unsupported")
+            target_usd = self._convert_to_usd(parsed_target, normalized_currency, data["rates_cache"])
+            if target_usd is None:
+                raise ValueError("alert_currency_unsupported")
 
-        alerts = data.setdefault("alerts", {})
-        raw = alerts.get(str(appid), {})
-        if not isinstance(raw, dict):
-            raw = {}
-        raw.update(
-            {
-                "active": bool(active),
-                "target_price_input": round(parsed_target, 2),
-                "target_currency": normalized_currency,
-                "target_price_usd": round(target_usd, 4),
-                "updated_at": utc_now_iso(),
-            }
-        )
-        alerts[str(appid)] = raw
-        self._save(data)
-        return self.get_bootstrap()
+            alerts = data.setdefault("alerts", {})
+            raw = alerts.get(str(appid), {})
+            if not isinstance(raw, dict):
+                raw = {}
+            raw.update(
+                {
+                    "active": bool(active),
+                    "target_price_input": round(parsed_target, 2),
+                    "target_currency": normalized_currency,
+                    "target_price_usd": round(target_usd, 4),
+                    "updated_at": utc_now_iso(),
+                }
+            )
+            alerts[str(appid)] = raw
+        return self._view_payload(data)
 
     def clear_price_alert(self, appid: int) -> Dict[str, Any]:
         if appid <= 0:
             raise ValueError("invalid_appid")
-        data = self._load()
-        data.get("alerts", {}).pop(str(appid), None)
-        self._save(data)
-        return self.get_bootstrap()
+        with self._mutate() as data:
+            data.get("alerts", {}).pop(str(appid), None)
+        return self._view_payload(data)
 
     def analyze_deals(self, query: str = "", history: Optional[List[Dict[str, str]]] = None) -> Dict[str, Any]:
         data = self._load()

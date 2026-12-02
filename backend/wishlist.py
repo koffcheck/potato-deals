@@ -101,47 +101,6 @@ class WishlistProvider:
             "on_sale": discount > 0,
         }
 
-    def _merge_wishlists(self, primary: List[Dict[str, Any]], fallback: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        merged: Dict[int, Dict[str, Any]] = {}
-        for fallback_order, game in enumerate(primary, start=1):
-            appid = self._safe_int(game.get("appid"))
-            if appid is None:
-                continue
-            merged[appid] = {
-                "appid": appid,
-                "title": str(game.get("title") or f"App {appid}"),
-                "order": self._safe_int(game.get("order")) or fallback_order,
-            }
-            price_snapshot = game.get("wishlist_price")
-            if isinstance(price_snapshot, dict):
-                merged[appid]["wishlist_price"] = price_snapshot
-
-        for fallback_order, game in enumerate(fallback, start=1):
-            appid = self._safe_int(game.get("appid"))
-            if appid is None:
-                continue
-            incoming_title = str(game.get("title") or f"App {appid}")
-            incoming_order = self._safe_int(game.get("order")) or fallback_order
-            incoming_price = game.get("wishlist_price")
-            if appid not in merged:
-                merged[appid] = {
-                    "appid": appid,
-                    "title": incoming_title,
-                    "order": incoming_order,
-                }
-                if isinstance(incoming_price, dict):
-                    merged[appid]["wishlist_price"] = incoming_price
-                continue
-
-            current = merged[appid]
-            if self._is_placeholder_title(current.get("title")) and not self._is_placeholder_title(incoming_title):
-                current["title"] = incoming_title
-            current["order"] = min(int(current.get("order", incoming_order)), incoming_order)
-            if "wishlist_price" not in current and isinstance(incoming_price, dict):
-                current["wishlist_price"] = incoming_price
-
-        return self._normalize_games(merged.values())
-
     def _normalize_games(self, games: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
         dedup: Dict[int, Dict[str, Any]] = {}
         for fallback_order, game in enumerate(games, start=1):
@@ -387,7 +346,9 @@ class WishlistProvider:
                 self._set_error_detail(last_error or "network_or_parse_error")
                 return [], "wishlist_network_error"
 
-            if not payload:
+            if not payload or not isinstance(payload, dict):
+                # The legacy endpoint now often answers with an empty list or a
+                # non-wishlist object; treat it as "nothing found", not success.
                 break
 
             chunk: List[Dict[str, Any]] = []
@@ -415,6 +376,7 @@ class WishlistProvider:
         normalized = self._normalize_games(all_games)
         if not normalized:
             self._set_error_detail("empty_or_private")
+            return [], "wishlist_empty_or_private"
         return normalized, "ok"
 
     def fetch_wishlist(self, steam_id: str, steam_api_key: str, api_mode: str) -> Tuple[List[Dict[str, Any]], str]:
@@ -434,45 +396,41 @@ class WishlistProvider:
                 return games, status
             return [], status
 
-        # auto mode:
-        # 1) Prefer public wishlist because it is the most complete for title/price hints.
-        # 2) Fall back to official endpoints only when public failed.
-        public_games, public_status = self.fetch_public_wishlist(steam_id)
-        public_detail = self.last_error_detail
-        if public_status == "ok":
-            return public_games, public_status
+        # auto mode. Valve retired the legacy store "wishlistdata" endpoint, so the
+        # official IWishlistService (works without a key for public wishlists) goes first.
+        details: List[str] = []
+        statuses: List[str] = []
+        is_numeric_id = steam_id.strip().isdigit()
 
-        if public_status == "wishlist_rate_limited":
-            return [], public_status
+        if is_numeric_id:
+            games, status = self.fetch_official_wishlist_without_key(steam_id)
+            if status == "ok":
+                return games, status
+            if status == "wishlist_rate_limited":
+                return [], status
+            statuses.append(status)
+            details.append(self.last_error_detail)
 
-        if api_key:
-            official_games, official_status = self.fetch_official_wishlist(steam_id, api_key)
-            official_detail = self.last_error_detail
-            if official_status == "ok":
-                # Best effort: also try public once more to enrich titles, but keep official result stable.
-                retry_public_games, retry_public_status = self.fetch_public_wishlist(steam_id)
-                if retry_public_status == "ok" and retry_public_games:
-                    return self._merge_wishlists(official_games, retry_public_games), "ok"
-                self._set_error_detail(official_detail)
-                return official_games, official_status
-            if official_status == "wishlist_rate_limited":
-                return [], official_status
-            self._set_error_detail(official_detail or public_detail)
-            return [], official_status
+        if api_key and is_numeric_id:
+            games, status = self.fetch_official_wishlist(steam_id, api_key)
+            if status in ("ok", "wishlist_rate_limited", "steam_api_key_invalid"):
+                return games, status
+            statuses.append(status)
+            details.append(self.last_error_detail)
 
-        # No key: use keyless official only as backup for appids.
-        official_games, official_status = self.fetch_official_wishlist_without_key(steam_id)
-        official_detail = self.last_error_detail
-        if official_status == "ok":
-            # Return official results directly; avoid a redundant public retry
-            # that was adding a 6th sequential HTTP request in the worst case.
-            self._set_error_detail(official_detail)
-            return official_games, official_status
-        if official_status == "wishlist_rate_limited":
-            return [], official_status
+        games, status = self.fetch_public_wishlist(steam_id)
+        if status in ("ok", "wishlist_rate_limited"):
+            return games, status
+        statuses.append(status)
+        details.append(self.last_error_detail)
 
-        self._set_error_detail(public_detail or official_detail)
-        return [], public_status
+        # Prefer the most informative failure: private/empty beats generic network errors.
+        for preferred in ("wishlist_private", "wishlist_empty_or_private", "steam_id_missing"):
+            if preferred in statuses:
+                self._set_error_detail(next((d for d in details if d), ""))
+                return [], preferred
+        self._set_error_detail(next((d for d in details if d), ""))
+        return [], statuses[0] if statuses else "wishlist_network_error"
 
     def parse_manual_wishlist(self, manual_text: str) -> Tuple[List[Dict[str, Any]], str]:
         lines = [line.strip() for line in manual_text.splitlines() if line.strip()]
