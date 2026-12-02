@@ -1,7 +1,7 @@
 {
   "name": "potato-deals",
-  "version": "3.1.16",
-  "author": "q2",
+  "version": "3.2.0",
+  "author": "koffcheck",
   "flags": [],
   "api_version": 1,
   "publish": {
@@ -11,6 +11,6 @@
       "prices"
     ],
     "description": "Stable Steam wishlist price monitor for Decky Loader.",
-    "image": "assets/icon.svg"
+    "image": "https://raw.githubusercontent.com/koffcheck/potato-deals/main/assets/banner.jpg"
   }
 }

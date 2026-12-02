@@ -8,13 +8,13 @@ No browser tabs, no searching, no leaving Game Mode.
 
 ## Download 📥
 
-> **Download this file:** `potato-deals-v3.1.16.zip`
+> **Download this file:** `potato-deals-v3.2.0.zip`
 >
 > Do not download `Source code (zip)` or `Source code (tar.gz)`.
 
 ### Get the Plugin
 
-- [Download Potato Deals v3.1.16 (.zip)](https://github.com/koffcheck/potato-deals/releases/download/v3.1.16/potato-deals-v3.1.16.zip)
+- [Download Potato Deals v3.2.0 (.zip)](https://github.com/koffcheck/potato-deals/releases/download/v3.2.0/potato-deals-v3.2.0.zip)
 - [Open the latest release](https://github.com/koffcheck/potato-deals/releases/latest)
 
 When the release page opens, look for the `Assets` section and download the file named like this:
@@ -27,6 +27,19 @@ When the release page opens, look for the `Assets` section and download the file
 - `Source code (tar.gz)`
 
 Those are automatic GitHub files. They are not the plugin.
+
+## What's New in 3.2.0 🆕
+
+- Wishlist sync uses Steam's official wishlist service first. The old store endpoint no longer works reliably.
+- An empty or private wishlist response no longer erases your saved games, prices and alerts.
+- Pins and notification settings are no longer lost when you change them during a price refresh.
+- Double-tapping Refresh no longer starts two syncs at once.
+- A choice of the US store region is no longer overwritten by auto-detection.
+- Discounts stay visible when prices are shown in a different currency.
+- The Historical Low is shown only when it is backed by real price history.
+- Steam rate limits are handled properly, and one refresh has a time limit.
+- The settings file is written safely, and API keys are stored with private file permissions.
+- If the backend cannot start, the panel shows the reason instead of staying empty.
 
 ## Why People Use It ✨
 
