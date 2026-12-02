@@ -1,5 +1,7 @@
 # Potato Deals 🥔
 
+**English** · [Русский](README.ru.md)
+
 ![Potato Deals](assets/banner.jpg)
 
 **Your Steam wishlist prices, right in Game Mode on Steam Deck.**
