@@ -1,9 +1,10 @@
 {
   "name": "potato-deals",
-  "version": "3.1.15",
+  "version": "3.1.16",
   "private": true,
   "type": "module",
   "description": "Potato Deals Decky Loader plugin",
+  "repository": "https://github.com/koffcheck/potato-deals",
   "scripts": {
     "build": "rollup -c",
     "watch": "rollup -c -w"

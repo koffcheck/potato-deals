@@ -8,13 +8,13 @@ No browser tabs, no searching, no leaving Game Mode.
 
 ## Download 📥
 
-> **Download this file:** `potato-deals-v3.1.15.zip`
+> **Download this file:** `potato-deals-v3.1.16.zip`
 >
 > Do not download `Source code (zip)` or `Source code (tar.gz)`.
 
 ### Get the Plugin
 
-- [Download Potato Deals v3.1.15 (.zip)](https://github.com/koffcheck/potato-deals/releases/download/v3.1.15/potato-deals-v3.1.15.zip)
+- [Download Potato Deals v3.1.16 (.zip)](https://github.com/koffcheck/potato-deals/releases/download/v3.1.16/potato-deals-v3.1.16.zip)
 - [Open the latest release](https://github.com/koffcheck/potato-deals/releases/latest)
 
 When the release page opens, look for the `Assets` section and download the file named like this:
