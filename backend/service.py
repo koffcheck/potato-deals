@@ -899,6 +899,13 @@ class PotatoDealsService:
                     for field in USER_CACHE_FIELDS:
                         if field in fresh_entry:
                             merged[field] = fresh_entry[field]
+                else:
+                    # First prices for this region: carry pins/notifications over
+                    # from the game's entries for other regions.
+                    for other in self._iter_app_cache_refs(data, appid):
+                        for field in USER_CACHE_FIELDS:
+                            if other.get(field):
+                                merged[field] = other[field]
                 data["price_cache"][key] = merged
 
             for game in data["wishlist"]:

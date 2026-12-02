@@ -1,97 +1,109 @@
 # Potato Deals 🥔
 
-![Potato Deals Banner](assets/banner.jpg)
+![Potato Deals](assets/banner.jpg)
 
-Potato Deals helps you check Steam Wishlist prices and sales directly on your Steam Deck.
+**Your Steam wishlist prices, right in Game Mode on Steam Deck.**
 
-No browser tabs, no searching, no leaving Game Mode.
+Potato Deals is a [Decky Loader](https://decky.xyz/) plugin. It shows the games on your Steam wishlist with their current prices and discounts in the Quick Access menu, so you can check what's on sale without opening a browser or the store.
 
 ## Download 📥
 
-> **Download this file:** `potato-deals-v3.2.0.zip`
->
-> Do not download `Source code (zip)` or `Source code (tar.gz)`.
+**[⬇️ Download Potato Deals v3.2.1](https://github.com/koffcheck/potato-deals/releases/download/v3.2.1/potato-deals-v3.2.1.zip)** · [All releases](https://github.com/koffcheck/potato-deals/releases)
 
-### Get the Plugin
+> Download the file named `potato-deals-vX.Y.Z.zip`.
+> `Source code (zip)` and `Source code (tar.gz)` are created automatically by GitHub. They are not the plugin and cannot be installed.
 
-- [Download Potato Deals v3.2.0 (.zip)](https://github.com/koffcheck/potato-deals/releases/download/v3.2.0/potato-deals-v3.2.0.zip)
-- [Open the latest release](https://github.com/koffcheck/potato-deals/releases/latest)
+## Installation 🚀
 
-When the release page opens, look for the `Assets` section and download the file named like this:
+You need [Decky Loader](https://decky.xyz/) installed on your Steam Deck.
 
-- `potato-deals-vX.Y.Z.zip`
+1. Download `potato-deals-vX.Y.Z.zip` to your Steam Deck (in Desktop Mode, or copy it over from your computer).
+2. In Game Mode, press `···` to open the Quick Access menu and go to **Decky**.
+3. Open **Settings** (the gear icon), then **Developer**.
+4. Choose **Install from ZIP** and select `potato-deals-vX.Y.Z.zip`.
+5. Open **Potato Deals** from the Decky menu.
 
-**Do not use these files:**
+To update, install the newer ZIP the same way. Your settings and saved prices are kept.
 
-- `Source code (zip)`
-- `Source code (tar.gz)`
+## First Start 🎮
 
-Those are automatic GitHub files. They are not the plugin.
+1. Open the **Settings** tab. Potato Deals tries to find your Steam ID automatically. If the field is empty, enter your SteamID64 (a 17-digit number, see [steamid.io](https://steamid.io/)).
+2. Pick your **store region**, **currency** and **language**.
+3. Go to the **Wishlist** tab and press **Refresh List**.
 
-## What's New in 3.2.0 🆕
+Your wishlist must be visible to the public: Steam → Profile → Edit Profile → Privacy Settings → **Game details: Public**. If it is private or friends-only, the plugin will tell you.
 
-- Wishlist sync uses Steam's official wishlist service first. The old store endpoint no longer works reliably.
-- An empty or private wishlist response no longer erases your saved games, prices and alerts.
-- Pins and notification settings are no longer lost when you change them during a price refresh.
-- Double-tapping Refresh no longer starts two syncs at once.
-- A choice of the US store region is no longer overwritten by auto-detection.
-- Discounts stay visible when prices are shown in a different currency.
-- The Historical Low is shown only when it is backed by real price history.
-- Steam rate limits are handled properly, and one refresh has a time limit.
-- The settings file is written safely, and API keys are stored with private file permissions.
-- If the backend cannot start, the panel shows the reason instead of staying empty.
+## Features ✨
 
-## Why People Use It ✨
+**Wishlist tab**
+- Every game on your wishlist, with its cover, current price, standard price and discount.
+- Metacritic score and release date. Unreleased games are marked.
+- Sort by biggest discount, lowest or highest price, title, wishlist order or Metacritic score.
+- Tap a game to open its Steam store page.
+- The list is cached, so it opens instantly and also works offline.
 
-- See wishlist prices without leaving Steam Deck Game Mode.
-- Spot discounts faster.
-- Check ratings and sale events in one place.
+**Sales tab**
+- Current and upcoming Steam sale events, taken from Steam itself, with dates and progress.
+- If Steam can't be reached, an approximate schedule of the big seasonal sales is shown.
 
-## Install in 30 Seconds 🚀
+**Settings tab**
+- Store regions: US, EU, UK, Russia, Kazakhstan, Uzbekistan, Turkey, Argentina, Ukraine, Brazil, China and India. Prices are taken from that region's Steam store.
+- Display currency: USD, EUR, RUB, KZT, UZS, TRY, UAH, BRL, CNY or GBP. Exchange rates are updated automatically.
+- Interface languages: English, Русский, 简体中文.
 
-Install takes about 30 seconds:
+## How It Works 🔧
 
-1. Open Decky Loader on your Steam Deck.
-2. Go to `Settings -> Developer`.
-3. Tap `Install from ZIP`.
-4. Pick the file `potato-deals-vX.Y.Z.zip`.
+- **Wishlist**: read from Steam's official wishlist service. No login or API key is needed for a public wishlist.
+- **Prices**: taken from the Steam store for the region you selected. All games are priced in a few batched requests. Covers and ratings are loaded once and then reused.
+- **Currency conversion**: done with exchange rates (refreshed every few hours) from [open.er-api.com](https://www.exchangerate-api.com/). If rates are unavailable, prices are shown in the store's own currency.
+- **Privacy**: all data stays on your Steam Deck in the plugin's data folder. The plugin needs no root access and sends nothing anywhere except requests to Steam, the exchange-rate service and CheapShark (for Metacritic scores).
 
-## What You Get 🎮
+## Troubleshooting 🛟
 
-- Your Steam Wishlist inside Game Mode.
-- Sorting by discount, price, rating, alphabet, and date added.
-- Steam store region support.
-- Active Steam sales in one place.
+| Problem | What to do |
+|---|---|
+| "List is empty or private" | Make your game details public (see First Start), then press Refresh List again. |
+| Some games have no price | The game is not sold in your selected region, is free, is delisted, or isn't released yet. You can check it in the Steam store for that region. |
+| Prices are missing right after changing region | Wait for the refresh to finish. The first refresh in a new region takes longer. |
+| "Rate limit" message | Steam is limiting requests for a short while. Wait a few minutes and refresh again. |
+| The panel says the plugin failed to start | Reinstall the latest ZIP. If it keeps happening, open an issue and include the message shown. |
 
-## Highlights ⭐
+## What's New in 3.2.1 🆕
 
-- Wishlist view built for Steam Deck.
-- Fast sorting for deal hunting.
-- Region-aware price support.
-- Sale tracking inside the plugin UI.
+- Prices are now loaded in batches. Large wishlists and region changes (for example to Uzbekistan) no longer leave most games without a price.
+- Pinned games stay pinned after you switch the store region.
 
-## Updates 🔄
+<details>
+<summary>3.2.0</summary>
 
-To update Potato Deals, download the newest release ZIP and install it again through Decky Loader.
+- Wishlist sync uses Steam's official wishlist service. The old store endpoint no longer works reliably.
+- An empty or private wishlist response no longer erases your saved games and prices.
+- Pressing Refresh twice no longer starts two syncs at once.
+- A choice of the US region is no longer overwritten by auto-detection.
+- Discount badges stay visible when prices are shown in another currency.
+- The data file is written safely and is readable only by you.
+- If the backend can't start, the panel shows the reason instead of staying empty.
 
-## FAQ ❓
+</details>
 
-**Which file should I download?**
+## Building From Source 🛠️
 
-Download the file named `potato-deals-vX.Y.Z.zip` from the release `Assets`.
+Requirements: Node.js 20+, Python 3.9+, `zip`.
 
-**Why does GitHub show other ZIP files?**
+```bash
+npm ci
+npm run typecheck
+npm test
+npm run build
+npm run package   # builds release/potato-deals-vX.Y.Z.zip
+```
 
-GitHub automatically creates `Source code` archives. They are for code, not for installation.
+The frontend is in `src/index.tsx` (React, `@decky/ui`). The Python backend is in `main.py` and `backend/`.
 
-**Where do I install it?**
+## Support 💬
 
-In Decky Loader: `Settings -> Developer -> Install from ZIP`.
-
-## Support 🛟
-
-If something does not work, open an issue and include your plugin version, selected Steam store region, and a short description of the problem.
+Found a bug or have an idea? [Open an issue](https://github.com/koffcheck/potato-deals/issues). Please include the plugin version (shown at the bottom of the Settings tab), your store region, and what happened.
 
 ## License 📄
 
-This project is licensed under the GPL-3.0 License. See [LICENSE](LICENSE) for details.
+GPL-3.0. See [LICENSE](LICENSE).

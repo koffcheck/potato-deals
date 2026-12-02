@@ -3,7 +3,7 @@ import json
 import re
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse, urlunparse
 
 from .http_utils import RequestFailedError, RateLimitError, fetch_json_with_retry, fetch_text_with_retry
@@ -876,12 +876,74 @@ class SteamPriceProvider:
         basic_payload = self._fetch_json(basic_url)
         return self._extract_basic_title(appid, basic_payload)
 
+    BATCH_SIZE = 50
+
+    def _fetch_batch_prices(
+        self,
+        appids: List[int],
+        region: str,
+        error_counts: Dict[str, int],
+    ) -> Tuple[Dict[int, Dict[str, Any]], bool]:
+        """Prices for many games per request (filters=price_overview).
+
+        Steam returns no price block for free, unreleased or package-only games;
+        those are left for the per-game detail request.
+        """
+        store_country = store_country_from_region(region)
+        prices: Dict[int, Dict[str, Any]] = {}
+        for start in range(0, len(appids), self.BATCH_SIZE):
+            chunk = appids[start : start + self.BATCH_SIZE]
+            url = (
+                "https://store.steampowered.com/api/appdetails"
+                f"?appids={','.join(str(appid) for appid in chunk)}&cc={store_country}&filters=price_overview"
+            )
+            try:
+                payload = self._fetch_json(url)
+            except RateLimitError:
+                self._record_error(error_counts, "rate_limited")
+                return prices, True
+            except RequestFailedError as err:
+                self._record_error(error_counts, str(err))
+                continue
+            if not isinstance(payload, dict):
+                self._record_error(error_counts, "invalid_appdetails_payload")
+                continue
+            for appid in chunk:
+                item = payload.get(str(appid))
+                if not isinstance(item, dict) or not item.get("success"):
+                    continue
+                data = item.get("data")
+                if not isinstance(data, dict) or not data.get("price_overview"):
+                    continue
+                price = self._extract_price(appid, {str(appid): item}, region)
+                if price and price.get("price") is not None:
+                    price["from_batch"] = True
+                    prices[appid] = price
+            time.sleep(0.3)
+        return prices, False
+
+    def _fetch_basic_title(self, appid: int, store_country: str) -> Optional[str]:
+        basic_url = (
+            f"https://store.steampowered.com/api/appdetails"
+            f"?appids={appid}&cc={store_country}&l=en&filters=basic"
+        )
+        basic_payload = self._fetch_json(basic_url)
+        return self._extract_basic_title(appid, basic_payload)
+
     def getCurrentPrices(
         self,
         appids: List[int],
         region: str,
         time_budget_seconds: Optional[float] = None,
+        detail_ids: Optional[List[int]] = None,
     ) -> Dict[str, Any]:
+        """Current prices for all games.
+
+        1. One batched request per 50 games gets every price quickly.
+        2. Full per-game details (title, cover, rating, release date, package
+           prices) only for games without a batched price or without cached
+           metadata, within the time budget. The rest is filled in on later refreshes.
+        """
         if not appids:
             return {
                 "prices": {},
@@ -894,20 +956,25 @@ class SteamPriceProvider:
 
         budget = self.time_budget_seconds if time_budget_seconds is None else time_budget_seconds
         started = time.monotonic()
-        results: Dict[int, Optional[Dict[str, Any]]] = {}
-        titles: Dict[int, str] = {}
-        rate_limited_ids = set()
-        deferred_ids: List[int] = []
-        rate_limited = False
         error_counts: Dict[str, int] = {}
         store_country = store_country_from_region(region)
 
-        for position, appid in enumerate(appids):
+        batch_prices, rate_limited = self._fetch_batch_prices(appids, region, error_counts)
+        results: Dict[int, Optional[Dict[str, Any]]] = {appid: batch_prices.get(appid) for appid in appids}
+        titles: Dict[int, str] = {}
+        rate_limited_ids = set()
+        deferred_ids: List[int] = []
+
+        wanted_details = set(detail_ids or [])
+        # Games without any price first, then games that only lack metadata.
+        queue = [appid for appid in appids if appid not in batch_prices]
+        queue += [appid for appid in appids if appid in batch_prices and appid in wanted_details]
+
+        for position, appid in enumerate(queue):
             if rate_limited or (budget > 0 and time.monotonic() - started > budget):
-                # Steam is throttling us or we ran out of time: keep the cached
-                # prices for the rest and try them on the next refresh.
-                for rest in appids[position:]:
-                    results[rest] = None
+                for rest in queue[position:]:
+                    if results.get(rest) is not None:
+                        continue  # already has a batched price; details can wait
                     if rate_limited:
                         rate_limited_ids.add(rest)
                     else:
@@ -920,9 +987,9 @@ class SteamPriceProvider:
                 payload = self._fetch_json(url)
             except RateLimitError:
                 rate_limited = True
-                rate_limited_ids.add(appid)
                 self._record_error(error_counts, "rate_limited")
-                results[appid] = None
+                if results.get(appid) is None:
+                    rate_limited_ids.add(appid)
                 continue
             except RequestFailedError as err:
                 self._record_error(error_counts, str(err))
@@ -932,11 +999,19 @@ class SteamPriceProvider:
                 self._record_error(error_counts, "invalid_appdetails_payload")
                 payload = None
 
-            results[appid] = self._extract_price(appid, payload, region) if payload else None
+            detailed = self._extract_price(appid, payload, region) if payload else None
+            if detailed is not None and (detailed.get("price") is not None or results.get(appid) is None):
+                results[appid] = detailed
+            elif detailed is not None and results.get(appid) is not None:
+                # Keep the batched price, take the metadata from the details.
+                for field in ("title", "metacritic_score", "release_date", "is_released", "capsule_url"):
+                    if detailed.get(field) not in (None, ""):
+                        results[appid][field] = detailed[field]  # type: ignore[index]
+
             title = self._extract_title(appid, payload) if payload else None
             if title:
                 titles[appid] = title
-            else:
+            elif results.get(appid) is None:
                 try:
                     basic_title = self._fetch_basic_title(appid, store_country)
                     if basic_title:
@@ -1171,7 +1246,19 @@ class SteamPriceProvider:
         updated = 0
         failed = 0
         started = time.monotonic()
-        batch = self.getCurrentPrices(appids, region)
+        # Per-game details are only needed for games we have no metadata for yet
+        # (in any region): covers and ratings do not depend on the region.
+        detail_ids = []
+        for appid in appids:
+            prefix = f"{appid}:"
+            known = any(
+                isinstance(entry, dict) and entry.get("capsule_url")
+                for key, entry in cache.items()
+                if str(key).startswith(prefix) or str(key) == str(appid)
+            )
+            if not known:
+                detail_ids.append(appid)
+        batch = self.getCurrentPrices(appids, region, detail_ids=detail_ids)
         batch_prices = batch.get("prices", {})
         deferred_ids = set(batch.get("deferred_ids", []))
         titles = batch.get("titles", {})
@@ -1219,6 +1306,13 @@ class SteamPriceProvider:
             ]
             game_cache["history"] = history
 
+            previous = game_cache.get("current")
+            if current.get("from_batch") and isinstance(previous, dict):
+                # A batched price carries no metadata: keep what we already know.
+                for field in ("title", "metacritic_score", "release_date", "capsule_url"):
+                    if current.get(field) in (None, "") and previous.get(field) not in (None, ""):
+                        current[field] = previous[field]
+            current.pop("from_batch", None)
             game_cache["current"] = current
 
             if current.get("release_date"):

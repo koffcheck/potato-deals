@@ -247,5 +247,68 @@ class SalesWindowTests(unittest.TestCase):
         self.assertEqual(name, "Autumn Sale")
 
 
+class BatchPriceTests(unittest.TestCase):
+    def test_prices_come_from_batch_even_if_details_fail(self):
+        from backend.providers import SteamPriceProvider
+
+        provider = SteamPriceProvider()
+        overview = {"currency": "USD", "initial": 2999, "final": 2999, "discount_percent": 0}
+
+        def fake_fetch(url):
+            if "filters=price_overview" in url:
+                return {
+                    "883710": {"success": True, "data": {"price_overview": overview}},
+                    "570": {"success": True, "data": []},
+                }
+            raise http_utils.RateLimitError("rate_limited")
+
+        with mock.patch.object(provider, "_fetch_json", side_effect=fake_fetch), mock.patch(
+            "backend.providers.time.sleep"
+        ):
+            result = provider.getCurrentPrices([883710, 570], "uz", detail_ids=[883710, 570])
+        self.assertEqual(result["prices"][883710]["price"], 29.99)
+        self.assertEqual(result["prices"][883710]["currency"], "USD")
+        self.assertIsNone(result["prices"][570])
+        self.assertTrue(result["rate_limited"])
+
+    def test_one_request_per_50_games(self):
+        from backend.providers import SteamPriceProvider
+
+        provider = SteamPriceProvider()
+        calls = []
+
+        def fake_fetch(url):
+            calls.append(url)
+            ids = url.split("appids=")[1].split("&")[0].split(",")
+            return {
+                i: {"success": True, "data": {"price_overview": {"currency": "USD", "initial": 100, "final": 100}}}
+                for i in ids
+            }
+
+        with mock.patch.object(provider, "_fetch_json", side_effect=fake_fetch), mock.patch(
+            "backend.providers.time.sleep"
+        ):
+            result = provider.getCurrentPrices(list(range(1, 121)), "uz", detail_ids=[])
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(all(result["prices"][i] for i in range(1, 121)))
+
+
+class RegionSwitchTests(unittest.TestCase):
+    def test_pin_survives_region_switch(self):
+        service = make_service(tempfile.mkdtemp())
+        with service._mutate() as data:
+            data["wishlist"] = [{"appid": 570, "title": "Dota", "order": 1}]
+            data["price_cache"]["570:us"] = {"pinned": True, "current": {"price": 1.0, "currency": "USD"}}
+            data["settings"]["region"] = "uz"
+
+        def fake_update(appids, region, cache):
+            cache.setdefault("570:uz", {})["current"] = {"price": 0.5, "currency": "USD"}
+            return {"titles": {}}
+
+        with mock.patch.object(service.price_provider, "update_prices", side_effect=fake_update):
+            service.update_prices()
+        self.assertTrue(service._load()["price_cache"]["570:uz"].get("pinned"))
+
+
 if __name__ == "__main__":
     unittest.main()
