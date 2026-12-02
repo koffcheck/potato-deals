@@ -1,19 +1,54 @@
-import React, { useState, useEffect, useCallback, useMemo } from "react";
+import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import {
-    ButtonItem,
     PanelSection,
     PanelSectionRow,
     TextField,
     Focusable,
-    DropdownItem,
-    showContextMenu,
-    Menu,
-    MenuItem,
+    Navigation,
     staticClasses,
 } from "@decky/ui";
-import { definePlugin, call } from "@decky/api";
+import { definePlugin, callable } from "@decky/api";
 
-const BUILD = "v3.1.15";
+// Injected at build time from package.json (see rollup.config.js).
+declare const __PLUGIN_VERSION__: string;
+const BUILD = `v${__PLUGIN_VERSION__}`;
+
+// ── Backend calls ──────────────────────────────────────────────────────────
+// Every Python method returns {success, result} or {success: false, error}.
+type BackendEnvelope = { success?: boolean; result?: any; error?: string } | null | undefined;
+
+const backend = {
+    getBootstrap: callable<[], BackendEnvelope>("get_bootstrap"),
+    getStartupError: callable<[], BackendEnvelope>("get_startup_error"),
+    getSalesEvents: callable<[], BackendEnvelope>("get_sales_events"),
+    saveSettings: callable<[{ patch: Record<string, unknown> }], BackendEnvelope>("save_settings"),
+    syncWishlist: callable<[{ steam_id?: string }], BackendEnvelope>("sync_wishlist"),
+    updateCurrencyRates: callable<[{ force: boolean }], BackendEnvelope>("update_currency_rates"),
+};
+
+const SYNC_TIMEOUT_MS = 150_000;
+const SAVE_TIMEOUT_MS = 10_000;
+const SALES_TIMEOUT_MS = 30_000;
+const RATES_TIMEOUT_MS = 30_000;
+
+class TimeoutError extends Error {
+    constructor() { super("timeout"); }
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new TimeoutError()), ms);
+    });
+    return Promise.race([promise, timeout]).finally(() => {
+        if (timer !== undefined) clearTimeout(timer);
+    });
+}
+
+// A wishlist sync keeps running in the backend after the Quick Access Menu is
+// closed, so the in-flight promise lives at module level: reopening the panel
+// re-attaches to it instead of starting a second sync.
+let inflightSync: Promise<any> | null = null;
 
 // ── Translations ───────────────────────────────────────────────────────────
 const TRANSLATIONS: Record<string, Record<string, string>> = {
@@ -81,7 +116,18 @@ const TRANSLATIONS: Record<string, Record<string, string>> = {
         txt_page_not_avail: "Страница пока недоступна",
         txt_dates_unconfirmed: "Даты не подтверждены",
         txt_loading_notice: "Загрузка может занять до 2 минут",
-        txt_dates_unavailable: "Даты недоступны"
+        txt_dates_unavailable: "Даты недоступны",
+        msg_backend_failed: "⚠️ Не удалось запустить плагин:",
+        msg_backend_not_ready: "⏳ Плагин ещё запускается, попробуйте через пару секунд",
+        msg_sync_busy: "⏳ Обновление уже идёт",
+        msg_sync_failed: "⚠️ Не удалось загрузить список",
+        msg_sync_key_invalid: "⚠️ Неверный ключ Steam API",
+        msg_storage_error: "⚠️ Не удалось сохранить данные",
+        msg_timeout: "время ожидания истекло",
+        msg_sales_fallback: "Нет связи со Steam. Показано примерное расписание.",
+        txt_fallback_calendar: "Примерное расписание",
+        lbl_sync: "Обновлено",
+        msg_region_changed: "Регион изменён, обновляю цены…"
     },
     en: {
         tab_wishlist: "Wishlist",
@@ -147,7 +193,18 @@ const TRANSLATIONS: Record<string, Record<string, string>> = {
         txt_page_not_avail: "Page not available yet",
         txt_dates_unconfirmed: "Dates not confirmed",
         txt_loading_notice: "Loading can take up to 2 minutes",
-        txt_dates_unavailable: "Dates not available"
+        txt_dates_unavailable: "Dates not available",
+        msg_backend_failed: "⚠️ Plugin backend failed to start:",
+        msg_backend_not_ready: "⏳ Plugin is still starting, try again in a moment",
+        msg_sync_busy: "⏳ An update is already running",
+        msg_sync_failed: "⚠️ Could not load the wishlist",
+        msg_sync_key_invalid: "⚠️ Steam API key is invalid",
+        msg_storage_error: "⚠️ Could not save data",
+        msg_timeout: "timed out",
+        msg_sales_fallback: "Steam sales feed unavailable. Showing an approximate schedule.",
+        txt_fallback_calendar: "Approximate schedule",
+        lbl_sync: "Synced",
+        msg_region_changed: "Region changed, refreshing prices…"
     },
     "zh-CN": {
         tab_wishlist: "愿望单",
@@ -213,7 +270,18 @@ const TRANSLATIONS: Record<string, Record<string, string>> = {
         txt_page_not_avail: "页面暂不可用",
         txt_dates_unconfirmed: "日期未确认",
         txt_loading_notice: "加载最多需要2分钟",
-        txt_dates_unavailable: "日期不可用"
+        txt_dates_unavailable: "日期不可用",
+        msg_backend_failed: "⚠️ 插件后端启动失败：",
+        msg_backend_not_ready: "⏳ 插件仍在启动，请稍后再试",
+        msg_sync_busy: "⏳ 正在更新中",
+        msg_sync_failed: "⚠️ 无法加载愿望单",
+        msg_sync_key_invalid: "⚠️ Steam API 密钥无效",
+        msg_storage_error: "⚠️ 无法保存数据",
+        msg_timeout: "请求超时",
+        msg_sales_fallback: "无法获取 Steam 特卖信息，显示大致日程。",
+        txt_fallback_calendar: "大致日程",
+        lbl_sync: "已同步",
+        msg_region_changed: "区域已更改，正在刷新价格…"
     }
 };
 
@@ -232,13 +300,31 @@ const PotatoIcon = () => (
 );
 
 // ── Helpers ────────────────────────────────────────────────────────────────
+// Returns the result or throws an Error carrying the backend error code.
 function unwrap(response: any): any {
-    if (!response) return null;
+    if (response == null) throw new Error("empty_response");
     if (typeof response === "object" && "success" in response) {
-        if (!response.success) { console.error("[PD] err:", response.error); return null; }
+        if (!response.success) {
+            console.error("[PD] backend error:", response.error);
+            throw new Error(String(response.error || "backend_error"));
+        }
         return response.result ?? null;
     }
     return response;
+}
+
+function dateLocale(lang: string): string {
+    if (lang === "ru") return "ru-RU";
+    if (lang === "zh-CN") return "zh-CN";
+    return "en-GB";
+}
+
+function errorMessage(e: any, lang: string): string {
+    const code = String(e?.message || "");
+    if (e instanceof TimeoutError || code === "timeout") return `${t("msg_sync_net", lang)} (${t("msg_timeout", lang)})`;
+    if (code === "backend_not_ready") return t("msg_backend_not_ready", lang);
+    if (code.includes("storage_write_failed")) return t("msg_storage_error", lang);
+    return t("msg_sync_failed", lang);
 }
 
 function fmt(price: any, currency: string | null | undefined): string {
@@ -250,13 +336,15 @@ function fmt(price: any, currency: string | null | undefined): string {
 
 function translateSyncStatus(status: string, detail: string, lang: string): string {
     if (status === "ok" || !status) return "";
+    if (status === "busy") return t("msg_sync_busy", lang);
     if (status === "steam_id_missing") return t("msg_sync_steam_id", lang);
-    if (status === "wishlist_empty_or_private") return t("msg_sync_empty", lang);
+    if (status === "steam_api_key_invalid") return t("msg_sync_key_invalid", lang);
+    if (status === "wishlist_empty_or_private" || status === "manual_wishlist_empty") return t("msg_sync_empty", lang);
     if (status === "wishlist_private") return t("msg_sync_private", lang);
     if (status === "wishlist_rate_limited") return t("msg_sync_limit", lang);
     if (detail === "parse_error") return t("msg_sync_html", lang);
-    if (status === "wishlist_network_error") return t("msg_sync_net", lang);
-    return `⚠️ ${status}`;
+    if (status === "wishlist_network_error" || status === "wishlist_http_error") return t("msg_sync_net", lang);
+    return t("msg_sync_failed", lang);
 }
 
 
@@ -276,6 +364,12 @@ const openSaleUrl = (url: string) => {
         // Beta UI may expose Browser.OpenURL instead of System.OpenInSystemBrowser
         if (sc?.Browser?.OpenURL) { sc.Browser.OpenURL(safeUrl); return; }
         if (sc?.System?.OpenInSystemBrowser) { sc.System.OpenInSystemBrowser(safeUrl); return; }
+        // Decky's own navigation helper (opens Steam's built-in web browser)
+        if (Navigation?.NavigateToExternalWeb) {
+            Navigation.NavigateToExternalWeb(safeUrl);
+            Navigation.CloseSideMenus?.();
+            return;
+        }
         // Try Steam internal navigation for store URLs
         if (safeUrl.includes('store.steampowered.com')) {
             const nav = (window as any).SteamUIStore?.WindowStore?.SteamUIWindows?.[0];
@@ -312,7 +406,9 @@ function GameCard({ game, lang }: { game: any; lang: string }) {
     const currency = game.converted_currency || game.current_currency || game.currency || "";
     const currentPriceRaw = game.converted_price ?? game.price ?? game.current_price;
     const initialPriceRaw = game.converted_initial_price ?? game.initial_price ?? currentPriceRaw;
-    const lowRaw = game.all_time_low_converted ?? game.all_time_low?.price ?? game.all_time_low_price;
+    const lowRaw = game.all_time_low_verified === false
+        ? null
+        : (game.all_time_low_converted ?? game.all_time_low?.price ?? game.all_time_low_price);
 
     const isReleased = game.is_released !== false;
     const currentPriceNum = parseFloat(currentPriceRaw);
@@ -334,7 +430,7 @@ function GameCard({ game, lang }: { game: any; lang: string }) {
         if (!game.release_date) return t("lbl_release_tba", lang);
         const ts = Date.parse(String(game.release_date));
         if (Number.isNaN(ts)) return String(game.release_date);
-        return new Date(ts).toLocaleDateString(lang === "ru" ? "ru-RU" : "en-GB", { day: "numeric", month: "long", year: "numeric" });
+        return new Date(ts).toLocaleDateString(dateLocale(lang), { day: "numeric", month: "long", year: "numeric" });
     })();
 
     const currentPriceLabel = hasPrice ? fmt(currentPriceNum, currency) : "—";
@@ -569,12 +665,18 @@ const REGION_OPTS = [
     { label: "BR", value: "br" }, { label: "CN", value: "cn" }, { label: "IN", value: "in" },
 ];
 
+// Shown when the live Steam feed is unavailable. Opens the Steam specials page.
 const SALES_FALLBACK = [
-    { name: "Steam Spring Sale", description: "Fallback calendar", url: "https://store.steampowered.com/sale/spring", startTs: 0, endTs: 0, status: "unknown", major: true },
-    { name: "Steam Summer Sale", description: "Fallback calendar", url: "https://store.steampowered.com/sale/summer", startTs: 0, endTs: 0, status: "unknown", major: true },
-    { name: "Steam Autumn Sale", description: "Fallback calendar", url: "https://store.steampowered.com/sale/autumn", startTs: 0, endTs: 0, status: "unknown", major: true },
-    { name: "Steam Winter Sale", description: "Fallback calendar", url: "https://store.steampowered.com/sale/winter", startTs: 0, endTs: 0, status: "unknown", major: true },
+    { name: "Steam Spring Sale", description: "", url: "https://store.steampowered.com/specials", startTs: 0, endTs: 0, status: "unknown", major: true, urlValid: true, fallback: true },
+    { name: "Steam Summer Sale", description: "", url: "https://store.steampowered.com/specials", startTs: 0, endTs: 0, status: "unknown", major: true, urlValid: true, fallback: true },
+    { name: "Steam Autumn Sale", description: "", url: "https://store.steampowered.com/specials", startTs: 0, endTs: 0, status: "unknown", major: true, urlValid: true, fallback: true },
+    { name: "Steam Winter Sale", description: "", url: "https://store.steampowered.com/specials", startTs: 0, endTs: 0, status: "unknown", major: true, urlValid: true, fallback: true },
 ];
+
+function localizedFallbackSales(lang: string) {
+    const dict = KNOWN_SALE_NAMES[lang] || KNOWN_SALE_NAMES["en"];
+    return SALES_FALLBACK.map(ev => ({ ...ev, name: dict[ev.name.toLowerCase()] || ev.name }));
+}
 
 const KNOWN_SALE_NAMES: Record<string, Record<string, string>> = {
     "ru": {
@@ -636,7 +738,7 @@ function normalizeSalesPayload(rawSales: any, lang: string): { events: any[]; wa
         .filter((ev: any) => ev.url !== "https://store.steampowered.com/");
 
     return {
-        events: normalized.length > 0 ? normalized : SALES_FALLBACK,
+        events: normalized.length > 0 ? normalized : localizedFallbackSales(lang),
         warning: String(rawSales?.warning || ""),
         source: String(rawSales?.source || ""),
         fetchedAt: String(rawSales?.fetched_at || ""),
@@ -649,7 +751,7 @@ const PotatoDeals = () => {
     const [activeTab, setActiveTab] = useState("wishlist");
     const [steamId, setSteamId] = useState("");
     const [currency, setCurrency] = useState("USD");
-    const [language, setLanguage] = useState("ru");
+    const [language, setLanguage] = useState("en");
     const [region, setRegion] = useState("us");
     const [games, setGames] = useState<any[]>([]);
     const [isLoading, setLoading] = useState(false);
@@ -658,11 +760,21 @@ const PotatoDeals = () => {
     const [sortStrategy, setSortStrategy] = useState("discount");
     const [isSortOpen, setSortOpen] = useState(false);
     const [lastSync, setLastSync] = useState("");
-    const [salesEvents, setSalesEvents] = useState<any[]>(SALES_FALLBACK);
+    const [salesEvents, setSalesEvents] = useState<any[]>(() => localizedFallbackSales("en"));
     const [salesWarning, setSalesWarning] = useState("");
     const [salesSource, setSalesSource] = useState("");
     const [salesFetchedAt, setSalesFetchedAt] = useState("");
     const [salesLoading, setSalesLoading] = useState(false);
+    const [ratesBusy, setRatesBusy] = useState(false);
+    const mountedRef = useRef(true);
+    const salesInflightRef = useRef(false);
+    const languageRef = useRef(language);
+    languageRef.current = language;
+
+    useEffect(() => {
+        mountedRef.current = true;
+        return () => { mountedRef.current = false; };
+    }, []);
 
     const sortedGames = useMemo(() => {
         const arr = [...games];
@@ -694,129 +806,200 @@ const PotatoDeals = () => {
         return arr;
     }, [games, sortStrategy]);
 
+    // Applies a bootstrap-like payload (games, settings, meta) to the UI.
+    const applyPayload = useCallback((data: any) => {
+        if (!data || !mountedRef.current) return;
+        if (data.meta && data.meta.wishlist_last_sync) setLastSync(data.meta.wishlist_last_sync);
+        if (Array.isArray(data.games)) setGames(data.games);
+    }, []);
+
+    // Throws on backend error or timeout so callers never report a false success.
     const saveSettings = useCallback(async (patch: Record<string, any>) => {
-        try {
-            await (call as any)("save_settings", { patch });
-        } catch (e) {
-            console.error("[PD] save_settings err:", e);
-        }
+        unwrap(await withTimeout(backend.saveSettings({ patch }), SAVE_TIMEOUT_MS));
     }, []);
 
     const refreshSales = useCallback(async () => {
+        if (salesInflightRef.current) return;
+        salesInflightRef.current = true;
+        const lang = languageRef.current;
         setSalesLoading(true);
         try {
-            const raw = await (call as any)("get_sales_events");
-            const data = unwrap(raw);
-            const normalized = normalizeSalesPayload(data, language);
+            const data = unwrap(await withTimeout(backend.getSalesEvents(), SALES_TIMEOUT_MS));
+            if (!mountedRef.current) return;
+            const normalized = normalizeSalesPayload(data, lang);
             setSalesEvents(normalized.events);
-            setSalesWarning(normalized.warning);
+            setSalesWarning(normalized.warning ? t("msg_sales_fallback", lang) : "");
             setSalesSource(normalized.source);
             setSalesFetchedAt(normalized.fetchedAt);
         } catch (e) {
             console.error("[PD] get_sales_events err:", e);
-            setSalesEvents(SALES_FALLBACK);
-            setSalesWarning("Live Steam sales feed unavailable. Showing fallback schedule.");
+            if (!mountedRef.current) return;
+            setSalesEvents(localizedFallbackSales(lang));
+            setSalesWarning(t("msg_sales_fallback", lang));
             setSalesSource("fallback_calendar");
             setSalesFetchedAt("");
+        } finally {
+            salesInflightRef.current = false;
+            if (mountedRef.current) setSalesLoading(false);
         }
-        setSalesLoading(false);
-    }, [language]);
+    }, []);
+
+    const runSync = useCallback(async (sid: string) => {
+        const lang = languageRef.current;
+        setLoading(true);
+        setStatusMsg(t("btn_loading", lang));
+        try {
+            const data = unwrap(await inflightSync);
+            if (!mountedRef.current) return;
+            applyPayload(data);
+            const txt = translateSyncStatus(data?.sync_status || "", data?.sync_status_detail || "", lang);
+            setStatusMsg(txt || `${t("msg_loaded", lang)} ${data?.games?.length ?? 0}`);
+        } catch (e: any) {
+            console.error("[PD] sync", e, sid ? "(with steam id)" : "");
+            if (mountedRef.current) setStatusMsg(errorMessage(e, lang));
+        } finally {
+            if (mountedRef.current) setLoading(false);
+        }
+    }, [applyPayload]);
+
+    const fetchWishlist = useCallback(async (steamIdOverride?: string) => {
+        if (inflightSync) return; // a sync is already running (double press, A + click, reopen)
+        const sid = (steamIdOverride ?? steamId).trim();
+        inflightSync = withTimeout(
+            (async () => {
+                if (sid) unwrap(await backend.saveSettings({ patch: { steam_id: sid } }));
+                return backend.syncWishlist({ steam_id: sid || undefined });
+            })(),
+            SYNC_TIMEOUT_MS,
+        );
+        const current = inflightSync;
+        current.catch(() => undefined).finally(() => {
+            if (inflightSync === current) inflightSync = null;
+        });
+        await runSync(sid);
+    }, [steamId, runSync]);
 
     useEffect(() => {
         let cancelled = false;
         const init = async () => {
             try {
-                const raw = await (call as any)("get_bootstrap");
-                if (cancelled) return;
-                const data = unwrap(raw);
-                if (!data) return;
-
-                if (data.meta && data.meta.wishlist_last_sync) setLastSync(data.meta.wishlist_last_sync);
+                const data = unwrap(await withTimeout(backend.getBootstrap(), SAVE_TIMEOUT_MS * 2));
+                if (cancelled || !data) return;
 
                 const s = data.settings || {};
-
+                const lang = String(s.language || "en");
                 if (s.steam_id) setSteamId(String(s.steam_id));
                 if (s.currency) setCurrency(String(s.currency));
-                if (s.language) setLanguage(String(s.language));
+                setLanguage(lang);
                 if (s.region) setRegion(String(s.region));
+                applyPayload(data);
 
-                const normalizedSales = normalizeSalesPayload(data.sales || {}, s.language || "ru");
+                const normalizedSales = normalizeSalesPayload(data.sales || {}, lang);
                 setSalesEvents(normalizedSales.events);
-                setSalesWarning(normalizedSales.warning);
-                setSalesSource(normalizedSales.source);
-                setSalesFetchedAt(normalizedSales.fetchedAt);
 
-                if (Array.isArray(data.games) && data.games.length > 0) {
-                    setGames(data.games);
-                    setStatusMsg(`${t("msg_cache", s.language || "ru")} ${data.games.length}`);
-                } else {
-                    setStatusMsg(s.steam_id ? t("msg_click_refresh", s.language || "ru") : t("msg_enter_id", s.language || "ru"));
+                if (inflightSync) {
+                    // Panel was reopened while a sync from earlier is still running.
+                    runSync(String(s.steam_id || ""));
+                    return;
                 }
-            } catch (e) {
+                if (data.refresh_running) {
+                    setStatusMsg(t("msg_sync_busy", lang));
+                } else if (Array.isArray(data.games) && data.games.length > 0) {
+                    setStatusMsg(`${t("msg_cache", lang)} ${data.games.length}`);
+                } else {
+                    setStatusMsg(s.steam_id ? t("msg_click_refresh", lang) : t("msg_enter_id", lang));
+                }
+
+                // Load exchange rates in the background if they are missing or stale,
+                // so converted prices appear without a manual button press.
+                const rates = data.rates_cache || {};
+                const updatedAt = Date.parse(String(rates.updated_at || ""));
+                const stale = Number.isNaN(updatedAt) || Date.now() - updatedAt > 6 * 3600 * 1000;
+                if (stale && String(s.currency || "USD") !== "USD") {
+                    withTimeout(backend.updateCurrencyRates({ force: false }), RATES_TIMEOUT_MS)
+                        .then(raw => { if (!cancelled) applyPayload(unwrap(raw)); })
+                        .catch(err => console.warn("[PD] background rates update failed", err));
+                }
+            } catch (e: any) {
                 console.error("[PD] init err", e);
+                if (cancelled) return;
+                // Show why the backend is not working instead of an empty panel.
+                let detail = String(e?.message || "");
+                try {
+                    const info = unwrap(await withTimeout(backend.getStartupError(), SAVE_TIMEOUT_MS));
+                    if (info?.error) detail = String(info.error);
+                } catch (inner) {
+                    console.error("[PD] get_startup_error failed", inner);
+                }
+                if (cancelled) return;
+                const lang = languageRef.current;
+                setStatusMsg(detail === "backend_not_ready"
+                    ? t("msg_backend_not_ready", lang)
+                    : `${t("msg_backend_failed", lang)} ${detail || t("msg_timeout", lang)}`);
             }
         };
         init();
         return () => { cancelled = true; };
-    }, []);
+    }, [applyPayload, runSync]);
 
     useEffect(() => {
         if (activeTab === "sales") {
             refreshSales();
         }
-    }, [activeTab, refreshSales]);
-
-    const fetchWishlist = async () => {
-        setLoading(true);
-        setStatusMsg(t("btn_loading", language));
-        const sid = steamId.trim();
-        try {
-            if (sid) await saveSettings({ steam_id: sid });
-            // Timeout guard: if backend doesn't respond in 120s, exit loading state.
-            const SYNC_TIMEOUT_MS = 120_000;
-            const timeoutPromise = new Promise<never>((_, reject) =>
-                setTimeout(() => reject(new Error("timeout")), SYNC_TIMEOUT_MS)
-            );
-            const raw = await Promise.race([
-                (call as any)("sync_wishlist", { steam_id: sid || undefined }),
-                timeoutPromise,
-            ]);
-            const data = unwrap(raw);
-            if (!data) { setStatusMsg("⚠️ Backend Error"); setLoading(false); return; }
-
-            if (data.meta && data.meta.wishlist_last_sync) setLastSync(data.meta.wishlist_last_sync);
-
-            if (Array.isArray(data.games) && data.games.length > 0) {
-                setGames(data.games);
-            }
-            const txt = translateSyncStatus(data.sync_status || "", data.sync_status_detail || "", language);
-            setStatusMsg(txt || `${t("msg_loaded", language)} ${data.games?.length ?? 0}`);
-        } catch (e: any) {
-            console.error("[PD] sync", e);
-            if (e?.message === "timeout") {
-                setStatusMsg(t("msg_sync_net", language) + " (timeout)");
-            } else {
-                setStatusMsg(t("msg_sync_net", language));
-            }
-        }
-        setLoading(false);
-    };
+    }, [activeTab, language, refreshSales]);
 
     const handleSaveSteamId = async () => {
+        if (saveStatus === "saving" || inflightSync) return;
+        const sid = steamId.trim();
         setSaveStatus("saving");
         try {
-            const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 10000));
-            await Promise.race([saveSettings({ steam_id: steamId.trim() }), timeout]);
+            await saveSettings({ steam_id: sid });
+            if (!mountedRef.current) return;
             setSaveStatus("done");
-            setTimeout(() => setSaveStatus("idle"), 2500);
-            // Auto-sync wishlist after successful save
-            fetchWishlist();
+            setTimeout(() => { if (mountedRef.current) setSaveStatus("idle"); }, 2500);
+            // Auto-sync wishlist after a successful save
+            fetchWishlist(sid);
         } catch (e: any) {
             console.error("[PD] save steam id:", e);
+            if (!mountedRef.current) return;
             setSaveStatus("idle");
-            setStatusMsg(e?.message === "timeout" ? t("msg_save_timeout", language) : t("msg_save_error", language));
+            setStatusMsg(e instanceof TimeoutError ? t("msg_save_timeout", language) : t("msg_save_error", language));
         }
     };
+
+    const updateRates = async (force: boolean) => {
+        if (ratesBusy) return;
+        setRatesBusy(true);
+        setStatusMsg(t("btn_loading", language));
+        try {
+            const res = unwrap(await withTimeout(backend.updateCurrencyRates({ force }), RATES_TIMEOUT_MS));
+            if (!mountedRef.current) return;
+            applyPayload(res);
+            setStatusMsg(res?.rates_update?.error ? t("msg_rates_err", language) : t("msg_rates_ok", language));
+        } catch (e) {
+            console.error("[PD] update rates:", e);
+            if (mountedRef.current) setStatusMsg(t("msg_rates_err", language));
+        } finally {
+            if (mountedRef.current) setRatesBusy(false);
+        }
+    };
+
+    const changeSetting = async (patch: Record<string, any>) => {
+        try {
+            await saveSettings(patch);
+        } catch (e) {
+            console.error("[PD] save setting:", e);
+            setStatusMsg(e instanceof TimeoutError ? t("msg_save_timeout", language) : t("msg_save_error", language));
+            return false;
+        }
+        return true;
+    };
+
+    const statusLine = statusMsg ? (
+        <div style={{ padding: "4px 8px 8px", color: "#6b7280", fontSize: "11px", textAlign: "center" }}>
+            {statusMsg}
+        </div>
+    ) : null;
 
     const SVG_WISHLIST = <svg width="14" height="14" fill="currentColor" viewBox="0 0 20 20"><path d="M7 3a1 1 0 000 2h6a1 1 0 100-2H7zM4 7a1 1 0 011-1h10a1 1 0 110 2H5a1 1 0 01-1-1zM2 11a2 2 0 012-2h12a2 2 0 012 2v4a2 2 0 01-2 2H4a2 2 0 01-2-2v-4z" /></svg>;
     const SVG_SALES = <svg width="14" height="14" fill="currentColor" viewBox="0 0 20 20"><path d="M6 2a1 1 0 00-1 1v1H4a2 2 0 00-2 2v10a2 2 0 002 2h12a2 2 0 002-2V6a2 2 0 00-2-2h-1V3a1 1 0 10-2 0v1H7V3a1 1 0 00-1-1zm0 5a1 1 0 000 2h8a1 1 0 100-2H6z" /></svg>;
@@ -850,11 +1033,12 @@ const PotatoDeals = () => {
                         letterSpacing: "0.05em",
                         boxShadow: "0 4px 6px -1px rgba(102,192,244,0.3)",
                         opacity: isLoading ? 0.6 : 1,
+                        pointerEvents: isLoading ? "none" : "auto",
                         transition: "opacity 150ms ease",
                         display: "flex", alignItems: "center", justifyContent: "center", gap: "6px"
                     }}
-                    onActivate={fetchWishlist}
-                    onClick={fetchWishlist}
+                    onActivate={() => fetchWishlist()}
+                    onClick={() => fetchWishlist()}
                 >
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
                         <path d="M21 2v6h-6" />
@@ -940,14 +1124,10 @@ const PotatoDeals = () => {
                     </div>
                 </PanelSectionRow>
             )}
-            {statusMsg && (
-                <div style={{ padding: "4px 8px 8px", color: "#6b7280", fontSize: "11px", textAlign: "center" }}>
-                    {statusMsg}
-                </div>
-            )}
+            {statusLine}
             {lastSync && (
                 <div style={{ padding: "0 8px 8px", color: "#475569", fontSize: "9px", textAlign: "center", textTransform: "uppercase", letterSpacing: "0.1em" }}>
-                    Sync: {new Date(lastSync).toLocaleString()}
+                    {t("lbl_sync", language)}: {new Date(lastSync).toLocaleString(dateLocale(language))}
                 </div>
             )}
             {sortedGames.map(game => (
@@ -1008,7 +1188,7 @@ const PotatoDeals = () => {
                     const isLive = status === "active" || (hasWindow && progress > 0 && progress < 100);
                     const isFuture = status === "upcoming" || (hasWindow && progress === 0);
                     const dateRange = hasWindow
-                        ? `${new Date(sDate).toLocaleDateString()} — ${new Date(eDate).toLocaleDateString()}`
+                        ? `${new Date(sDate).toLocaleDateString(dateLocale(language))} - ${new Date(eDate).toLocaleDateString(dateLocale(language))}`
                         : t("txt_dates_unconfirmed", language) || "Dates not confirmed";
                     const isConfirmed = status === "active" || status === "upcoming";
                     const isClickable = ev.urlValid && ev.url && ev.url !== "https://store.steampowered.com/";
@@ -1087,8 +1267,8 @@ const PotatoDeals = () => {
                 salesEvents.length > 0 && (
                     <div style={{ fontSize: "8px", color: "#475569", textAlign: "center", padding: "0 24px 24px", textTransform: "uppercase", fontWeight: "bold", letterSpacing: "0.2em", lineHeight: 1.625 }}>
                         {t("sales_disclaimer", language)}
-                        {salesSource ? ` • ${salesSource}` : ""}
-                        {salesFetchedAt ? ` • ${new Date(salesFetchedAt).toLocaleString()}` : ""}
+                        {salesSource === "fallback_calendar" ? ` • ${t("txt_fallback_calendar", language)}` : ""}
+                        {salesFetchedAt ? ` • ${new Date(salesFetchedAt).toLocaleString(dateLocale(language))}` : ""}
                         {salesLoading ? " • ..." : ""}
                     </div>
                 )
@@ -1139,15 +1319,26 @@ const PotatoDeals = () => {
 
             <PanelSectionRow>
                 <OptionRow label={t("lbl_currency", language)} options={CURRENCY_OPTS} value={currency}
-                    onChange={v => { setCurrency(v); saveSettings({ currency: v }); }} />
+                    onChange={async v => {
+                        setCurrency(v);
+                        // Conversion happens in the backend: refresh rates (cached if fresh) and the view.
+                        if (await changeSetting({ currency: v })) updateRates(false);
+                    }} />
             </PanelSectionRow>
             <PanelSectionRow>
                 <OptionRow label={t("lbl_language", language)} options={LANGUAGE_OPTS} value={language}
-                    onChange={v => { setLanguage(v); saveSettings({ language: v }); }} />
+                    onChange={v => { setLanguage(v); changeSetting({ language: v }); }} />
             </PanelSectionRow>
             <PanelSectionRow>
                 <OptionRow label={t("lbl_region", language)} options={REGION_OPTS} value={region}
-                    onChange={v => { setRegion(v); saveSettings({ region: v }); }} />
+                    onChange={async v => {
+                        setRegion(v);
+                        // Prices differ per store region, so fetch them again.
+                        if (await changeSetting({ region: v })) {
+                            setStatusMsg(t("msg_region_changed", language));
+                            fetchWishlist();
+                        }
+                    }} />
             </PanelSectionRow>
 
             <PanelSectionRow>
@@ -1159,37 +1350,12 @@ const PotatoDeals = () => {
                         fontWeight: 900, fontSize: "12px", textTransform: "uppercase",
                         letterSpacing: "0.05em",
                         boxShadow: "0 4px 6px -1px rgba(102,192,244,0.3)",
+                        opacity: ratesBusy ? 0.6 : 1,
                         transition: "opacity 150ms ease",
                         display: "flex", alignItems: "center", justifyContent: "center", gap: "6px"
                     }}
-                    onActivate={async () => {
-                        setStatusMsg(t("btn_loading", language));
-                        try {
-                            const raw = await (call as any)("update_currency_rates", { force: true });
-                            const res = unwrap(raw);
-                            if (res && res.rates_update && res.rates_update.error) {
-                                setStatusMsg(t("msg_rates_err", language) + ": " + res.rates_update.error);
-                            } else {
-                                setStatusMsg(t("msg_rates_ok", language));
-                            }
-                        } catch {
-                            setStatusMsg(t("msg_rates_err", language));
-                        }
-                    }}
-                    onClick={async () => {
-                        setStatusMsg(t("btn_loading", language));
-                        try {
-                            const raw = await (call as any)("update_currency_rates", { force: true });
-                            const res = unwrap(raw);
-                            if (res && res.rates_update && res.rates_update.error) {
-                                setStatusMsg(t("msg_rates_err", language) + ": " + res.rates_update.error);
-                            } else {
-                                setStatusMsg(t("msg_rates_ok", language));
-                            }
-                        } catch {
-                            setStatusMsg(t("msg_rates_err", language));
-                        }
-                    }}
+                    onActivate={() => updateRates(true)}
+                    onClick={() => updateRates(true)}
                 >
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
                         <polyline points="23 4 23 10 17 10"></polyline>
@@ -1200,6 +1366,7 @@ const PotatoDeals = () => {
                 </Focusable>
             </PanelSectionRow>
 
+            {statusLine}
             <div style={{ padding: "8px", color: "#374151", fontSize: "10px", textAlign: "right" }}>
                 {BUILD}
             </div>
@@ -1218,7 +1385,6 @@ const PotatoDeals = () => {
     );
 };
 
-// @ts-ignore
 export default definePlugin(() => ({
     name: "Potato Deals",
     titleView: <div className={staticClasses.Title}>🥔 Potato Deals</div>,
