@@ -22,6 +22,7 @@ const backend = {
     getStartupError: callable<[], BackendEnvelope>("get_startup_error"),
     getSalesEvents: callable<[], BackendEnvelope>("get_sales_events"),
     saveSettings: callable<[{ patch: Record<string, unknown> }], BackendEnvelope>("save_settings"),
+    updatePrices: callable<[], BackendEnvelope>("update_prices"),
     syncWishlist: callable<[{ steam_id?: string }], BackendEnvelope>("sync_wishlist"),
     updateCurrencyRates: callable<[{ force: boolean }], BackendEnvelope>("update_currency_rates"),
 };
@@ -45,10 +46,26 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
     });
 }
 
-// A wishlist sync keeps running in the backend after the Quick Access Menu is
-// closed, so the in-flight promise lives at module level: reopening the panel
-// re-attaches to it instead of starting a second sync.
-let inflightSync: Promise<any> | null = null;
+// A refresh keeps running in the backend after the Quick Access Menu is closed,
+// so the in-flight promise lives at module level: reopening the panel
+// re-attaches to it instead of starting a second one.
+let inflightRefresh: Promise<any> | null = null;
+
+// `queue: false` ignores the request while a refresh is running (double press);
+// `queue: true` runs it right after the current one, e.g. for a new region.
+function startRefresh(call: () => Promise<BackendEnvelope>, queue: boolean): Promise<any> | null {
+    const previous = inflightRefresh;
+    if (previous && !queue) return null;
+    const run = (async () => {
+        if (previous) await previous.catch(() => undefined);
+        return withTimeout(call(), SYNC_TIMEOUT_MS);
+    })();
+    inflightRefresh = run;
+    run.catch(() => undefined).finally(() => {
+        if (inflightRefresh === run) inflightRefresh = null;
+    });
+    return run;
+}
 
 // ── Translations ───────────────────────────────────────────────────────────
 const TRANSLATIONS: Record<string, Record<string, string>> = {
@@ -115,7 +132,7 @@ const TRANSLATIONS: Record<string, Record<string, string>> = {
         lbl_price_inconsistent: "Данные цены противоречивы",
         txt_page_not_avail: "Страница пока недоступна",
         txt_dates_unconfirmed: "Даты не подтверждены",
-        txt_loading_notice: "Загрузка может занять до 2 минут",
+        txt_loading_notice: "Обычно это занимает несколько секунд",
         txt_dates_unavailable: "Даты недоступны",
         msg_backend_failed: "⚠️ Не удалось запустить плагин:",
         msg_backend_not_ready: "⏳ Плагин ещё запускается, попробуйте через пару секунд",
@@ -127,7 +144,18 @@ const TRANSLATIONS: Record<string, Record<string, string>> = {
         msg_sales_fallback: "Нет связи со Steam. Показано примерное расписание.",
         txt_fallback_calendar: "Примерное расписание",
         lbl_sync: "Обновлено",
-        msg_region_changed: "Регион изменён, обновляю цены…"
+        msg_region_changed: "Регион изменён, обновляю цены…",
+        price_free: "Бесплатно",
+        price_region: "Недоступна в регионе",
+        price_not_sold: "Не продаётся",
+        price_upcoming: "Ещё не вышла",
+        badge_upcoming: "Скоро",
+        deck_3: "Проверено",
+        deck_2: "Играбельно",
+        deck_1: "Не поддерживается",
+        deck_0: "Нет данных",
+        msg_prices_updated: "Цены обновлены, игр:",
+        msg_storage_read: "⚠️ Не удалось прочитать сохранённые данные. Закройте и снова откройте панель."
     },
     en: {
         tab_wishlist: "Wishlist",
@@ -192,7 +220,7 @@ const TRANSLATIONS: Record<string, Record<string, string>> = {
         lbl_price_inconsistent: "Price data inconsistent",
         txt_page_not_avail: "Page not available yet",
         txt_dates_unconfirmed: "Dates not confirmed",
-        txt_loading_notice: "Loading can take up to 2 minutes",
+        txt_loading_notice: "This usually takes a few seconds",
         txt_dates_unavailable: "Dates not available",
         msg_backend_failed: "⚠️ Plugin backend failed to start:",
         msg_backend_not_ready: "⏳ Plugin is still starting, try again in a moment",
@@ -204,7 +232,18 @@ const TRANSLATIONS: Record<string, Record<string, string>> = {
         msg_sales_fallback: "Steam sales feed unavailable. Showing an approximate schedule.",
         txt_fallback_calendar: "Approximate schedule",
         lbl_sync: "Synced",
-        msg_region_changed: "Region changed, refreshing prices…"
+        msg_region_changed: "Region changed, refreshing prices…",
+        price_free: "Free",
+        price_region: "Not in this region",
+        price_not_sold: "Not for sale",
+        price_upcoming: "Not released",
+        badge_upcoming: "Upcoming",
+        deck_3: "Verified",
+        deck_2: "Playable",
+        deck_1: "Unsupported",
+        deck_0: "Unknown",
+        msg_prices_updated: "Prices updated, games:",
+        msg_storage_read: "⚠️ Could not read saved data. Close and reopen the panel."
     },
     "zh-CN": {
         tab_wishlist: "愿望单",
@@ -269,7 +308,7 @@ const TRANSLATIONS: Record<string, Record<string, string>> = {
         lbl_price_inconsistent: "价格数据不一致",
         txt_page_not_avail: "页面暂不可用",
         txt_dates_unconfirmed: "日期未确认",
-        txt_loading_notice: "加载最多需要2分钟",
+        txt_loading_notice: "通常只需几秒钟",
         txt_dates_unavailable: "日期不可用",
         msg_backend_failed: "⚠️ 插件后端启动失败：",
         msg_backend_not_ready: "⏳ 插件仍在启动，请稍后再试",
@@ -281,7 +320,18 @@ const TRANSLATIONS: Record<string, Record<string, string>> = {
         msg_sales_fallback: "无法获取 Steam 特卖信息，显示大致日程。",
         txt_fallback_calendar: "大致日程",
         lbl_sync: "已同步",
-        msg_region_changed: "区域已更改，正在刷新价格…"
+        msg_region_changed: "区域已更改，正在刷新价格…",
+        price_free: "免费",
+        price_region: "该区域不可用",
+        price_not_sold: "未出售",
+        price_upcoming: "尚未发售",
+        badge_upcoming: "即将推出",
+        deck_3: "已验证",
+        deck_2: "可玩",
+        deck_1: "不受支持",
+        deck_0: "未知",
+        msg_prices_updated: "价格已更新，游戏数：",
+        msg_storage_read: "⚠️ 无法读取已保存的数据，请关闭并重新打开面板。"
     }
 };
 
@@ -319,10 +369,25 @@ function dateLocale(lang: string): string {
     return "en-GB";
 }
 
+// Steam often knows only the month, quarter or year of a future release.
+function releaseLabel(raw: any, lang: string): string {
+    const text = String(raw || "").trim();
+    if (!text) return t("lbl_release_tba", lang);
+    if (/^(Q\d )?\d{4}$/.test(text)) return text;
+    const ts = Date.parse(text);
+    if (Number.isNaN(ts)) return text;
+    const iso = /^\d{4}-\d{2}(-\d{2})?$/.exec(text);
+    return new Date(ts).toLocaleDateString(dateLocale(lang), {
+        day: iso && !iso[1] ? undefined : "numeric", month: "long", year: "numeric",
+        timeZone: iso ? "UTC" : undefined, // ISO dates are parsed as UTC midnight
+    });
+}
+
 function errorMessage(e: any, lang: string): string {
     const code = String(e?.message || "");
     if (e instanceof TimeoutError || code === "timeout") return `${t("msg_sync_net", lang)} (${t("msg_timeout", lang)})`;
     if (code === "backend_not_ready") return t("msg_backend_not_ready", lang);
+    if (code.includes("storage_read_failed")) return t("msg_storage_read", lang);
     if (code.includes("storage_write_failed")) return t("msg_storage_error", lang);
     return t("msg_sync_failed", lang);
 }
@@ -386,10 +451,14 @@ const openSaleUrl = (url: string) => {
     }
 };
 
+// Steam's own compatibility categories: 1 unsupported, 2 playable, 3 verified.
+const DECK_COLORS: Record<number, string> = { 0: "#64748b", 1: "#f87171", 2: "#fbbf24", 3: "#4ade80" };
+
 // ── Game card ──────────────────────────────────────────────────────────────
 function GameCard({ game, lang }: { game: any; lang: string }) {
     const [imgTry, setImgTry] = useState(0);
     const imgUrls = [
+        game.cover_url,
         `https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${game.appid}/library_600x900_2x.jpg`,
         game.capsule_url,
         `https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${game.appid}/capsule_616x353.jpg`,
@@ -406,14 +475,10 @@ function GameCard({ game, lang }: { game: any; lang: string }) {
     const currency = game.converted_currency || game.current_currency || game.currency || "";
     const currentPriceRaw = game.converted_price ?? game.price ?? game.current_price;
     const initialPriceRaw = game.converted_initial_price ?? game.initial_price ?? currentPriceRaw;
-    const lowRaw = game.all_time_low_verified === false
-        ? null
-        : (game.all_time_low_converted ?? game.all_time_low?.price ?? game.all_time_low_price);
 
     const isReleased = game.is_released !== false;
     const currentPriceNum = parseFloat(currentPriceRaw);
     const initialPriceNum = parseFloat(initialPriceRaw);
-    const historicLowNum = parseFloat(lowRaw);
 
     const priceDataInconsistent = game.price_data_consistent === false || !!game.price_data_error;
 
@@ -426,15 +491,16 @@ function GameCard({ game, lang }: { game: any; lang: string }) {
     const hasPrice = currentPriceRaw != null && currentPriceRaw !== "" && !isNaN(currentPriceNum);
     const hasInitial = initialPriceRaw != null && initialPriceRaw !== "" && !isNaN(initialPriceNum);
 
-    const releaseDateLabel = (() => {
-        if (!game.release_date) return t("lbl_release_tba", lang);
-        const ts = Date.parse(String(game.release_date));
-        if (Number.isNaN(ts)) return String(game.release_date);
-        return new Date(ts).toLocaleDateString(dateLocale(lang), { day: "numeric", month: "long", year: "numeric" });
-    })();
+    const releaseDateLabel = releaseLabel(game.release_date, lang);
 
-    const currentPriceLabel = hasPrice ? fmt(currentPriceNum, currency) : "—";
-    const stdPriceLabel = hasInitial ? fmt(initialPriceNum, currency) : "—";
+    // Say why there is no price instead of showing a bare dash.
+    const reasonKey: Record<string, string> = {
+        free: "price_free", region: "price_region", not_sold: "price_not_sold", upcoming: "price_upcoming",
+    };
+    const reason = reasonKey[String(game.availability || "")];
+    const deck = Number(game.deck_compat) || 0;
+    const currentPriceLabel = reason ? t(reason, lang) : hasPrice ? fmt(currentPriceNum, currency) : "—";
+    const stdPriceLabel = hasInitial && !reason ? fmt(initialPriceNum, currency) : "—";
     const storeUrl = sanitizeStoreUrl(game.store_url || `https://store.steampowered.com/app/${game.appid}/`);
 
     return (
@@ -565,6 +631,18 @@ function GameCard({ game, lang }: { game: any; lang: string }) {
                                 -{discount}%
                             </div>
                         )}
+
+                        {!isReleased && (
+                            <div style={{
+                                position: "absolute", top: "6px", left: "50%", transform: "translateX(-50%)",
+                                backgroundColor: "rgba(23,26,33,0.9)", color: "#66c0f4",
+                                fontSize: "9px", fontWeight: 900, padding: "2px 6px",
+                                borderRadius: "4px", textTransform: "uppercase", whiteSpace: "nowrap",
+                                border: "1px solid rgba(102,192,244,0.4)"
+                            }}>
+                                {t("badge_upcoming", lang)}
+                            </div>
+                        )}
                     </div>
                 </div>
 
@@ -573,7 +651,7 @@ function GameCard({ game, lang }: { game: any; lang: string }) {
 
                     <div style={{ display: "flex", flexDirection: "column", gap: "1px", width: "100%", overflow: "visible" }}>
                         <div style={{ fontSize: "9px", color: "#64748b", textTransform: "uppercase", fontWeight: 800, whiteSpace: "normal" }}>{t("lbl_current_price", lang)}</div>
-                        <div style={{ fontSize: "11px", fontWeight: "normal", color: "#beee11", whiteSpace: "nowrap" }}>{currentPriceLabel}</div>
+                        <div style={{ fontSize: "11px", fontWeight: "normal", color: reason && reason !== "price_free" ? "#94a3b8" : "#beee11", whiteSpace: "nowrap" }}>{currentPriceLabel}</div>
                     </div>
 
                     <div style={{ display: "flex", flexDirection: "column", gap: "1px", width: "100%", overflow: "visible" }}>
@@ -584,6 +662,11 @@ function GameCard({ game, lang }: { game: any; lang: string }) {
                     <div style={{ display: "flex", flexDirection: "column", gap: "1px", width: "100%", overflow: "visible" }}>
                         <div style={{ fontSize: "8px", color: "#64748b", textTransform: "uppercase", fontWeight: 800, whiteSpace: "normal" }}>{t("lbl_release_date", lang)}</div>
                         <div style={{ fontSize: "9px", fontWeight: "normal", color: "#cbd5e1", whiteSpace: "nowrap" }}>{releaseDateLabel}</div>
+                    </div>
+
+                    <div style={{ display: "flex", flexDirection: "column", gap: "1px", width: "100%", overflow: "visible" }}>
+                        <div style={{ fontSize: "8px", color: "#64748b", textTransform: "uppercase", fontWeight: 800, whiteSpace: "normal" }}>Steam Deck</div>
+                        <div style={{ fontSize: "9px", fontWeight: "normal", color: DECK_COLORS[deck] || DECK_COLORS[0], whiteSpace: "nowrap" }}>{t(`deck_${deck in DECK_COLORS ? deck : 0}`, lang)}</div>
                     </div>
 
                 </div>
@@ -630,6 +713,7 @@ function OptionRow({ label, options, value, onChange }: {
 
 // ── Application State & Logic ──────────────────────────────────────────────
 const TABS = ["wishlist", "sales", "settings"];
+const SORT_MODES = ["discount", "price_asc", "price_desc", "title_asc", "date_added", "metacritic"];
 const TAB_KEYS: Record<string, string> = { wishlist: "tab_wishlist", sales: "tab_sales", settings: "tab_settings" };
 
 const TAB_ON: React.CSSProperties = {
@@ -809,7 +893,8 @@ const PotatoDeals = () => {
     // Applies a bootstrap-like payload (games, settings, meta) to the UI.
     const applyPayload = useCallback((data: any) => {
         if (!data || !mountedRef.current) return;
-        if (data.meta && data.meta.wishlist_last_sync) setLastSync(data.meta.wishlist_last_sync);
+        const synced = data.meta?.price_last_sync || data.meta?.wishlist_last_sync;
+        if (synced) setLastSync(synced);
         if (Array.isArray(data.games)) setGames(data.games);
     }, []);
 
@@ -844,40 +929,42 @@ const PotatoDeals = () => {
         }
     }, []);
 
-    const runSync = useCallback(async (sid: string) => {
+    // Shows the progress and the outcome of a refresh; also used to re-attach
+    // to one that was started before the panel was closed.
+    const follow = useCallback(async (refresh: Promise<any>) => {
         const lang = languageRef.current;
+        const superseded = () => inflightRefresh !== null && inflightRefresh !== refresh; // a queued one follows
         setLoading(true);
         setStatusMsg(t("btn_loading", lang));
         try {
-            const data = unwrap(await inflightSync);
-            if (!mountedRef.current) return;
+            const data = unwrap(await refresh);
+            if (!mountedRef.current || superseded()) return;
             applyPayload(data);
-            const txt = translateSyncStatus(data?.sync_status || "", data?.sync_status_detail || "", lang);
-            setStatusMsg(txt || `${t("msg_loaded", lang)} ${data?.games?.length ?? 0}`);
+            const count = data?.games?.length ?? 0;
+            const summary = data?.price_update_summary;
+            const problem = summary
+                ? (summary.busy ? t("msg_sync_busy", lang) : summary.updated === 0 && count > 0 ? t("msg_sync_net", lang) : "")
+                : translateSyncStatus(data?.sync_status || "", data?.sync_status_detail || "", lang);
+            setStatusMsg(problem || `${t(summary ? "msg_prices_updated" : "msg_loaded", lang)} ${count}`);
         } catch (e: any) {
-            console.error("[PD] sync", e, sid ? "(with steam id)" : "");
-            if (mountedRef.current) setStatusMsg(errorMessage(e, lang));
+            console.error("[PD] refresh", e);
+            if (mountedRef.current && !superseded()) setStatusMsg(errorMessage(e, lang));
         } finally {
-            if (mountedRef.current) setLoading(false);
+            if (mountedRef.current && !superseded()) setLoading(false);
         }
     }, [applyPayload]);
 
-    const fetchWishlist = useCallback(async (steamIdOverride?: string) => {
-        if (inflightSync) return; // a sync is already running (double press, A + click, reopen)
+    const fetchWishlist = useCallback((steamIdOverride?: string) => {
         const sid = (steamIdOverride ?? steamId).trim();
-        inflightSync = withTimeout(
-            (async () => {
-                if (sid) unwrap(await backend.saveSettings({ patch: { steam_id: sid } }));
-                return backend.syncWishlist({ steam_id: sid || undefined });
-            })(),
-            SYNC_TIMEOUT_MS,
-        );
-        const current = inflightSync;
-        current.catch(() => undefined).finally(() => {
-            if (inflightSync === current) inflightSync = null;
-        });
-        await runSync(sid);
-    }, [steamId, runSync]);
+        // A new Steam ID waits for the running refresh; a repeated press is ignored.
+        const run = startRefresh(() => backend.syncWishlist({ steam_id: sid || undefined }), steamIdOverride !== undefined);
+        if (run) follow(run);
+    }, [steamId, follow]);
+
+    const refreshPrices = useCallback((queue: boolean) => {
+        const run = startRefresh(() => backend.updatePrices(), queue);
+        if (run) follow(run);
+    }, [follow]);
 
     useEffect(() => {
         let cancelled = false;
@@ -892,30 +979,32 @@ const PotatoDeals = () => {
                 if (s.currency) setCurrency(String(s.currency));
                 setLanguage(lang);
                 if (s.region) setRegion(String(s.region));
+                if (SORT_MODES.includes(String(s.sort_mode))) setSortStrategy(String(s.sort_mode));
                 applyPayload(data);
 
                 const normalizedSales = normalizeSalesPayload(data.sales || {}, lang);
                 setSalesEvents(normalizedSales.events);
 
-                if (inflightSync) {
-                    // Panel was reopened while a sync from earlier is still running.
-                    runSync(String(s.steam_id || ""));
+                languageRef.current = lang;
+                if (inflightRefresh) {
+                    // Panel was reopened while an earlier refresh is still running.
+                    follow(inflightRefresh);
                     return;
                 }
                 if (data.refresh_running) {
                     setStatusMsg(t("msg_sync_busy", lang));
+                } else if (data.prices_stale) {
+                    refreshPrices(false); // also loads exchange rates when needed
+                    return;
                 } else if (Array.isArray(data.games) && data.games.length > 0) {
                     setStatusMsg(`${t("msg_cache", lang)} ${data.games.length}`);
                 } else {
                     setStatusMsg(s.steam_id ? t("msg_click_refresh", lang) : t("msg_enter_id", lang));
                 }
 
-                // Load exchange rates in the background if they are missing or stale,
+                // Load exchange rates in the background if shown prices need them,
                 // so converted prices appear without a manual button press.
-                const rates = data.rates_cache || {};
-                const updatedAt = Date.parse(String(rates.updated_at || ""));
-                const stale = Number.isNaN(updatedAt) || Date.now() - updatedAt > 6 * 3600 * 1000;
-                if (stale && String(s.currency || "USD") !== "USD") {
+                if (data.rates_needed) {
                     withTimeout(backend.updateCurrencyRates({ force: false }), RATES_TIMEOUT_MS)
                         .then(raw => { if (!cancelled) applyPayload(unwrap(raw)); })
                         .catch(err => console.warn("[PD] background rates update failed", err));
@@ -933,14 +1022,14 @@ const PotatoDeals = () => {
                 }
                 if (cancelled) return;
                 const lang = languageRef.current;
-                setStatusMsg(detail === "backend_not_ready"
-                    ? t("msg_backend_not_ready", lang)
+                setStatusMsg(detail === "backend_not_ready" || detail.includes("storage_read_failed")
+                    ? errorMessage({ message: detail }, lang)
                     : `${t("msg_backend_failed", lang)} ${detail || t("msg_timeout", lang)}`);
             }
         };
         init();
         return () => { cancelled = true; };
-    }, [applyPayload, runSync]);
+    }, [applyPayload, follow, refreshPrices]);
 
     useEffect(() => {
         if (activeTab === "sales") {
@@ -949,7 +1038,7 @@ const PotatoDeals = () => {
     }, [activeTab, language, refreshSales]);
 
     const handleSaveSteamId = async () => {
-        if (saveStatus === "saving" || inflightSync) return;
+        if (saveStatus === "saving") return;
         const sid = steamId.trim();
         setSaveStatus("saving");
         try {
@@ -993,6 +1082,13 @@ const PotatoDeals = () => {
             return false;
         }
         return true;
+    };
+
+    const chooseSort = (mode: string) => {
+        setSortOpen(false);
+        if (mode === sortStrategy) return;
+        setSortStrategy(mode);
+        changeSetting({ sort_mode: mode });
     };
 
     const statusLine = statusMsg ? (
@@ -1112,8 +1208,8 @@ const PotatoDeals = () => {
                                                 background: sortStrategy === o.val ? "rgba(255,255,255,0.05)" : "transparent",
                                                 borderBottom: "1px solid rgba(255,255,255,0.05)"
                                             }}
-                                            onActivate={() => { setSortStrategy(o.val); setSortOpen(false); }}
-                                            onClick={() => { setSortStrategy(o.val); setSortOpen(false); }}
+                                            onActivate={() => chooseSort(o.val)}
+                                            onClick={() => chooseSort(o.val)}
                                         >
                                             {sortStrategy === o.val ? `✓ ${o.lbl}` : o.lbl}
                                         </Focusable>
@@ -1327,16 +1423,24 @@ const PotatoDeals = () => {
             </PanelSectionRow>
             <PanelSectionRow>
                 <OptionRow label={t("lbl_language", language)} options={LANGUAGE_OPTS} value={language}
-                    onChange={v => { setLanguage(v); changeSetting({ language: v }); }} />
+                    onChange={async v => {
+                        if (v === language) return;
+                        setLanguage(v);
+                        // Steam also translates game titles, so ask for them again.
+                        if (await changeSetting({ language: v }) && games.length > 0) refreshPrices(true);
+                    }} />
             </PanelSectionRow>
             <PanelSectionRow>
                 <OptionRow label={t("lbl_region", language)} options={REGION_OPTS} value={region}
                     onChange={async v => {
+                        if (v === region) return;
                         setRegion(v);
-                        // Prices differ per store region, so fetch them again.
+                        // Prices differ per store region: fetch them again, after
+                        // the running refresh if there is one.
                         if (await changeSetting({ region: v })) {
                             setStatusMsg(t("msg_region_changed", language));
-                            fetchWishlist();
+                            if (games.length > 0) refreshPrices(true);
+                            else fetchWishlist();
                         }
                     }} />
             </PanelSectionRow>
