@@ -23,6 +23,10 @@ logger = logging.getLogger("potato_deals.service")
 # overwrite them with its older snapshot.
 USER_CACHE_FIELDS = ("pinned", "notify_enabled")
 SYNTHETIC_SOURCES = {"synthetic_baseline", "current_snapshot"}
+SORT_MODES = {"discount", "price_asc", "price_desc", "title_asc", "date_added", "metacritic"}
+# Opening the panel refreshes prices that are older than this.
+PRICES_MAX_AGE = timedelta(minutes=30)
+RATES_MAX_AGE = timedelta(hours=6)
 
 
 class PotatoDealsService:
@@ -521,7 +525,7 @@ class PotatoDealsService:
             return value if value in {"compact", "expanded"} else "compact"
 
         if key in {"sort_mode"}:
-            return value if value in {"wishlist", "discount", "last_sale", "alphabet"} else "wishlist"
+            return value if value in SORT_MODES else "discount"
 
         if key in {"filter_price_min", "filter_price_max"}:
             if value in (None, ""):
@@ -748,10 +752,12 @@ class PotatoDealsService:
         if is_released is None:
             is_released = cache.get("is_released")
         capsule_url = current.get("capsule_url") or cache.get("capsule_url")
+        cover_url = current.get("cover_url")
+        deck_compat = current.get("deck_compat")
         store_url = current.get("store_url") or cache.get("store_url")
         
         # Fallback to other regional caches if global metadata is missing
-        if not metacritic or not release_date or is_released is None or not capsule_url or not store_url:
+        if not all((metacritic, release_date, capsule_url, cover_url, deck_compat, store_url)) or is_released is None:
             for other_cache in self._iter_app_cache_refs(data, appid):
                 other_current = other_cache.get("current") or {}
                 if not metacritic:
@@ -763,6 +769,8 @@ class PotatoDealsService:
                     if is_r is None:
                         is_r = other_cache.get("is_released")
                     is_released = is_r
+                cover_url = cover_url or other_current.get("cover_url")
+                deck_compat = deck_compat or other_current.get("deck_compat")
                 if not capsule_url:
                     capsule_url = other_current.get("capsule_url") or other_cache.get("capsule_url")
                 if not store_url:
@@ -801,7 +809,6 @@ class PotatoDealsService:
             "history": history_preview,
             "itad_history": cache.get("itad_history", []) if isinstance(cache.get("itad_history", []), list) else [],
             "history_source": history_source,
-            "history_unofficial": history_source == "steamdb_unofficial",
             "status": self._derive_status(cache),
             "notify_enabled": bool(cache.get("notify_enabled", False)),
             "pinned": bool(cache.get("pinned", False)),
@@ -813,6 +820,10 @@ class PotatoDealsService:
             "release_date": release_date,
             "is_released": is_released,
             "capsule_url": capsule_url,
+            "cover_url": cover_url,
+            "deck_compat": deck_compat or 0,
+            # Why there is no price: ok / free / upcoming / region / not_sold, or None if unknown.
+            "availability": current.get("availability"),
             "store_url": store_url,
             "price_data_consistent": bool(current.get("price_data_consistent", True)) and not currency_mismatch,
             "price_data_error": current.get("price_data_error") or ("currency_mismatch" if currency_mismatch else None),
@@ -828,6 +839,32 @@ class PotatoDealsService:
                 "source": "fallback_calendar",
                 "fetched_at": utc_now_iso(),
             }
+
+    def _is_older_than(self, raw: Any, max_age: timedelta) -> bool:
+        moment = self._safe_iso_to_datetime(str(raw or ""))
+        return moment is None or datetime.now(timezone.utc) - moment > max_age
+
+    def _region_entries(self, data: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Current prices known for the selected region."""
+        region = self._get_region(data)
+        entries = (self._resolve_game_cache(data, int(game["appid"]), region) for game in data["wishlist"])
+        return [entry["current"] for entry in entries if entry.get("current")]
+
+    def _prices_stale(self, data: Dict[str, Any]) -> bool:
+        if not data["wishlist"]:
+            return False
+        return not self._region_entries(data) or self._is_older_than(
+            data["meta"].get("price_last_sync"), PRICES_MAX_AGE
+        )
+
+    def _rates_needed(self, data: Dict[str, Any]) -> bool:
+        """True when shown prices need a conversion and the rates are missing or old."""
+        target = str(data["settings"].get("currency") or "USD").upper()
+        needs_conversion = any(
+            entry.get("price") and str(entry.get("currency") or target).upper() != target
+            for entry in self._region_entries(data)
+        )
+        return needs_conversion and self._is_older_than(data["rates_cache"].get("updated_at"), RATES_MAX_AGE)
 
     def get_bootstrap(self) -> Dict[str, Any]:
         with self._data_lock:
@@ -862,6 +899,8 @@ class PotatoDealsService:
             # Fetching them on every panel open caused first-open hangs on slow networks.
             payload = self._view_payload(data)
             payload["refresh_running"] = self._refresh_lock.locked()
+            payload["prices_stale"] = self._prices_stale(data)
+            payload["rates_needed"] = self._rates_needed(data)
             return payload
 
     def save_settings(self, patch: Dict[str, Any]) -> Dict[str, Any]:
@@ -880,6 +919,8 @@ class PotatoDealsService:
         work_cache: Dict[str, Any],
         appids: List[int],
         title_map: Dict[int, str],
+        region: str,
+        refreshed: bool,
         notify: bool,
     ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
         """Merge a refreshed price cache into the latest saved data."""
@@ -911,10 +952,14 @@ class PotatoDealsService:
             for game in data["wishlist"]:
                 appid = int(game.get("appid", 0))
                 hinted = title_map.get(appid)
-                if hinted and str(game.get("title", "")).startswith("App "):
+                # The fast source returns titles in the panel's language; the
+                # older one only in English, good enough to replace "App 123".
+                localized = (work_cache.get(build_price_cache_key(appid, region)) or {}).get("current") or {}
+                if hinted and (localized.get("availability") or str(game.get("title", "")).startswith("App ")):
                     game["title"] = hinted
 
-            data["meta"]["price_last_sync"] = utc_now_iso()
+            if refreshed:
+                data["meta"]["price_last_sync"] = utc_now_iso()
             if notify:
                 notifications = self._collect_notifications(data)
         return data, notifications
@@ -948,7 +993,8 @@ class PotatoDealsService:
         region = self._get_region(snapshot)
         work_cache = snapshot["price_cache"]
 
-        summary = self.price_provider.update_prices(appids, region, work_cache)
+        language = str(snapshot["settings"].get("language") or "en")
+        summary = self.price_provider.update_prices(appids, region, work_cache, language=language)
         title_map = summary.get("titles", {}) if isinstance(summary, dict) else {}
         for appid in appids:
             entry = work_cache.get(build_price_cache_key(appid, region)) or {}
@@ -959,7 +1005,13 @@ class PotatoDealsService:
         itad_key = str(snapshot.get("settings", {}).get("itad_api_key", "") or "").strip()
         self._fetch_itad_history(work_cache, appids, region, itad_key)
 
-        data, notifications = self._commit_price_refresh(work_cache, appids, title_map, notify)
+        # An offline attempt updates nothing and must not look like a fresh sync.
+        refreshed = summary.get("updated") != 0
+        data, notifications = self._commit_price_refresh(
+            work_cache, appids, title_map, region, refreshed, notify
+        )
+        if refreshed and self._rates_needed(data):
+            data = self._store_rates(force=False)[0]
         return data, summary, notifications
 
     def _collect_notifications(self, data: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -1183,12 +1235,16 @@ class PotatoDealsService:
         payload["notifications"] = notifications
         return payload
 
-    def update_currency_rates(self, force: bool = False) -> Dict[str, Any]:
+    def _store_rates(self, force: bool) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         existing = self._load()["rates_cache"]
         result = self.exchange_provider.update_rates(existing, force=force)
         with self._mutate() as data:
             data["rates_cache"] = result["cache"]
             data["meta"]["rates_last_sync"] = data["rates_cache"].get("updated_at")
+        return data, result
+
+    def update_currency_rates(self, force: bool = False) -> Dict[str, Any]:
+        data, result = self._store_rates(force)
         payload = self._view_payload(data)
         payload["rates_update"] = {
             "from_cache": result["from_cache"],

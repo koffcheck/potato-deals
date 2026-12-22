@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
@@ -25,7 +26,7 @@ def default_data() -> Dict[str, Any]:
             "manual_wishlist": "",
             "discount_notify_threshold": 50,
             "view_mode": "compact",
-            "sort_mode": "wishlist",
+            "sort_mode": "discount",
             "filter_on_sale": False,
             "filter_never_discounted": False,
             "filter_price_min": None,
@@ -55,6 +56,10 @@ MAX_BACKUPS = 3
 
 class StorageWriteError(OSError):
     """Raised when the data file could not be written."""
+
+
+class StorageReadError(OSError):
+    """Raised when an existing data file could not be read."""
 
 
 class DataStore:
@@ -91,6 +96,18 @@ class DataStore:
     def _read_json(self, path: str) -> Any:
         with open(path, "r", encoding="utf-8") as handle:
             return json.load(handle)
+
+    def _read_data_file(self) -> Any:
+        """Reads the data file, riding out a short I/O or permission glitch."""
+        for delay in (0.05, 0.2, None):
+            try:
+                return self._read_json(self.file_path)
+            except FileNotFoundError:
+                raise
+            except OSError as err:
+                if delay is None:
+                    raise StorageReadError("storage_read_failed") from err
+                time.sleep(delay)
 
     def _restore_from_backup(self) -> Optional[Dict[str, Any]]:
         for path in self._backup_paths():
@@ -164,7 +181,9 @@ class DataStore:
         with self._lock:
             raw: Any = None
             try:
-                raw = self._read_json(self.file_path)
+                # An unreadable file raises StorageReadError: working with defaults
+                # here would let the next save wipe the user's real data.
+                raw = self._read_data_file()
             except FileNotFoundError:
                 raw = self._restore_from_backup() or default_data()
                 try:
@@ -179,10 +198,6 @@ class DataStore:
                     self._atomic_write(raw)
                 except OSError:
                     pass
-            except OSError:
-                # Temporary read problem (permissions, I/O). Do NOT treat the file
-                # as corrupt: leave it alone and work with defaults for now.
-                raw = default_data()
 
             if not isinstance(raw, dict):
                 self._backup_current_file("invalid_root")

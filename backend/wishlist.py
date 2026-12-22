@@ -418,6 +418,11 @@ class WishlistProvider:
             statuses.append(status)
             details.append(self.last_error_detail)
 
+        if "wishlist_empty_or_private" in statuses:
+            # Steam did answer: the slow retired endpoint cannot know more.
+            self._set_error_detail("empty_or_private")
+            return [], "wishlist_empty_or_private"
+
         games, status = self.fetch_public_wishlist(steam_id)
         if status in ("ok", "wishlist_rate_limited"):
             return games, status

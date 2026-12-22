@@ -17,7 +17,7 @@ sys.path.insert(0, ROOT)
 from backend import http_utils  # noqa: E402
 from backend.itad_provider import ITADHistoryProvider  # noqa: E402
 from backend.service import PotatoDealsService  # noqa: E402
-from backend.store import DataStore, StorageWriteError  # noqa: E402
+from backend.store import DataStore, StorageReadError, StorageWriteError  # noqa: E402
 from backend.wishlist import WishlistProvider  # noqa: E402
 
 
@@ -115,7 +115,7 @@ class ServiceTests(unittest.TestCase):
         started = threading.Event()
         release = threading.Event()
 
-        def slow_update(appids, region, cache):
+        def slow_update(appids, region, cache, language):
             started.set()
             release.wait(5)
             cache["570:us"]["current"] = {"price": 7.0, "initial_price": 10.0, "currency": "USD", "on_sale": True}
@@ -204,7 +204,8 @@ class StoreTests(unittest.TestCase):
         tmp = tempfile.mkdtemp()
         store = DataStore(tmp)
         with mock.patch.object(store, "_read_json", side_effect=PermissionError("denied")):
-            store.load()
+            with self.assertRaises(StorageReadError):
+                store.load()
         self.assertTrue(os.path.exists(store.file_path))
         self.assertEqual([p for p in os.listdir(tmp) if p.endswith(".bak")], [])
 
@@ -278,6 +279,8 @@ class BatchPriceTests(unittest.TestCase):
         calls = []
 
         def fake_fetch(url):
+            if "GetItems" in url:
+                raise http_utils.RequestFailedError("http_error_500")
             calls.append(url)
             ids = url.split("appids=")[1].split("&")[0].split(",")
             return {
@@ -301,7 +304,7 @@ class RegionSwitchTests(unittest.TestCase):
             data["price_cache"]["570:us"] = {"pinned": True, "current": {"price": 1.0, "currency": "USD"}}
             data["settings"]["region"] = "uz"
 
-        def fake_update(appids, region, cache):
+        def fake_update(appids, region, cache, language):
             cache.setdefault("570:uz", {})["current"] = {"price": 0.5, "currency": "USD"}
             return {"titles": {}}
 
