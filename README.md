@@ -10,7 +10,7 @@ Potato Deals is a [Decky Loader](https://decky.xyz/) plugin. It shows the games 
 
 ## Download 📥
 
-**[⬇️ Download Potato Deals v3.2.1](https://github.com/koffcheck/potato-deals/releases/download/v3.2.1/potato-deals-v3.2.1.zip)** · [All releases](https://github.com/koffcheck/potato-deals/releases)
+**[⬇️ Download Potato Deals v3.3.0](https://github.com/koffcheck/potato-deals/releases/download/v3.3.0/potato-deals-v3.3.0.zip)** · [All releases](https://github.com/koffcheck/potato-deals/releases)
 
 > Download the file named `potato-deals-vX.Y.Z.zip`.
 > `Source code (zip)` and `Source code (tar.gz)` are created automatically by GitHub. They are not the plugin and cannot be installed.
@@ -39,8 +39,11 @@ Your wishlist must be visible to the public: Steam → Profile → Edit Profile 
 
 **Wishlist tab**
 - Every game on your wishlist, with its cover, current price, standard price and discount.
+- Steam Deck compatibility: Verified, Playable or Unsupported.
+- If a game has no price, the card says why: it is free, not released yet, not available in your region or not for sale.
 - Metacritic score and release date. Unreleased games are marked.
-- Sort by biggest discount, lowest or highest price, title, wishlist order or Metacritic score.
+- Sort by biggest discount, lowest or highest price, title, wishlist order or Metacritic score. Your choice is remembered.
+- Prices older than 30 minutes refresh by themselves when you open the panel.
 - Tap a game to open its Steam store page.
 - The list is cached, so it opens instantly and also works offline.
 
@@ -56,7 +59,7 @@ Your wishlist must be visible to the public: Steam → Profile → Edit Profile 
 ## How It Works 🔧
 
 - **Wishlist**: read from Steam's official wishlist service. No login or API key is needed for a public wishlist.
-- **Prices**: taken from the Steam store for the region you selected. All games are priced in a few batched requests. Covers and ratings are loaded once and then reused.
+- **Prices**: taken from the Steam store for the region you selected. One request brings prices, titles, covers and Steam Deck compatibility for 100 games at once. If it is unavailable, the plugin falls back to the older, slower way.
 - **Currency conversion**: done with exchange rates (refreshed every few hours) from [open.er-api.com](https://www.exchangerate-api.com/). If rates are unavailable, prices are shown in the store's own currency.
 - **Privacy**: all data stays on your Steam Deck in the plugin's data folder. The plugin needs no root access and sends nothing anywhere except requests to Steam, the exchange-rate service and CheapShark (for Metacritic scores).
 
@@ -65,15 +68,29 @@ Your wishlist must be visible to the public: Steam → Profile → Edit Profile 
 | Problem | What to do |
 |---|---|
 | "List is empty or private" | Make your game details public (see First Start), then press Refresh List again. |
-| Some games have no price | The game is not sold in your selected region, is free, is delisted, or isn't released yet. You can check it in the Steam store for that region. |
-| Prices are missing right after changing region | Wait for the refresh to finish. The first refresh in a new region takes longer. |
+| A game has no price | The card says why. A dash means the price has not loaded yet: refresh the list. |
+| Prices are missing right after changing region | Wait a few seconds for the refresh to finish. |
 | "Rate limit" message | Steam is limiting requests for a short while. Wait a few minutes and refresh again. |
 | The panel says the plugin failed to start | Reinstall the latest ZIP. If it keeps happening, open an issue and include the message shown. |
 
-## What's New in 3.2.1 🆕
+## What's New in 3.3.0 🆕
+
+- Refreshing prices takes a few seconds instead of about a minute.
+- Cards show Steam Deck compatibility and the reason when there is no price.
+- Prices refresh by themselves when you open the panel, and the sort order is remembered.
+- Game titles follow the plugin language, and new games have covers again.
+- A temporary file read error can no longer erase your list and prices.
+- Prices appear in your chosen currency right away, without updating exchange rates by hand.
+- Changing the region while a refresh is running is no longer ignored.
+- Pre-orders are no longer marked as released.
+
+<details>
+<summary>3.2.1</summary>
 
 - Prices are now loaded in batches. Large wishlists and region changes (for example to Uzbekistan) no longer leave most games without a price.
 - Pinned games stay pinned after you switch the store region.
+
+</details>
 
 <details>
 <summary>3.2.0</summary>
