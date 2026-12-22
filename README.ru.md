@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/banner.jpg" alt="Potato Deals" width="100%">
+<img src="assets/hero.jpg" alt="Potato Deals" width="100%">
 
 # 🥔 Potato Deals
 
